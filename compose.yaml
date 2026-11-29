@@ -1,0 +1,34 @@
+# Invoice Extract in Docker (built on the target host, e.g. rpi5):
+#   git clone <repo> && cd invoice-extract
+#   cp .env.example .env        # then edit: OPENAI_BASE_URL must be a LAN address, not localhost
+#   docker compose up -d --build
+# UI on http://<host>:8010. SQLite + uploads live in ./data (gitignored; copy it over to keep history).
+services:
+  app:
+    build: .
+    image: invoice-extract:latest
+    container_name: invoice-extract
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      DATA_DIR: /data
+    ports:
+      - "8010:8010"
+    volumes:
+      - ./data:/data
+
+  # Optional standalone workers (set EMBEDDED_WORKERS=false in .env first):
+  #   docker compose --profile workers up -d --scale worker=2
+  worker:
+    profiles: [workers]
+    image: invoice-extract:latest
+    depends_on: [app]
+    restart: unless-stopped
+    command: ["python", "-m", "app.worker"]
+    env_file: .env
+    environment:
+      DATA_DIR: /data
+    volumes:
+      - ./data:/data
+    healthcheck:
+      disable: true
