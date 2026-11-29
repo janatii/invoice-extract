@@ -18,7 +18,7 @@ cd C:\Users\janatii\invoice-extract
 - Public: https://invoices.janatii.net (NPM proxy host 22 on rpi4, access list `janati`: password required).
 - LAN: http://192.168.100.21:8010 (**no login**). Port 8000 is avoided: NPM host 21 (`agg.janatii.net`, no auth) points at PC:8000.
 
-Kafka runs on the Pi 4: `~/containers/kafka` on `192.168.100.115:9092` (single-node KRaft,
+Kafka runs on the Pi 5: `~/containers/kafka` on `192.168.100.133:9092` (single-node KRaft,
 `kafka/compose.yaml`). Set in `.env` (`KAFKA_BOOTSTRAP_SERVERS`).
 
 Fresh setup: `python -m venv .venv; .venv\Scripts\pip install -r requirements.txt; copy .env.example .env`.
@@ -88,7 +88,7 @@ Measured (6 test documents, NuExtract Q8 on the 7900 XTX): 1 worker 36 s, 4 work
 | `app/worker.py` | Worker pool (Kafka consumers), auto-scales to the `workers` setting |
 | `app/db.py` | SQLite: `invoices` (status queued/processing/ok/error, pages_json) and `settings` |
 | `app/main.py` | REST API, starts embedded workers |
-| `kafka/compose.yaml` | Kafka broker (deployed on rpi4) |
+| `kafka/compose.yaml` | Kafka broker (deployed on rpi5) |
 
 ## API
 
