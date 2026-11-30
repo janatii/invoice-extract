@@ -1,0 +1,193 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#ffffff" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#1a1e24" media="(prefers-color-scheme: dark)">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<title>Invoice Extract</title>
+<link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+<header>
+  <h1>Invoice Extract</h1>
+  <nav>
+    <button data-tab="extract" class="active">Extract</button>
+    <button data-tab="history" data-filter="needs_review">Review <span id="review-count" class="count" hidden></span></button>
+    <button data-tab="history" data-filter="">History</button>
+    <button data-tab="settings">Settings</button>
+  </nav>
+  <span id="queue-badge" class="badge" title="Extraction queue"></span>
+  <span id="model-badge" class="badge" title="Active models"></span>
+</header>
+
+<main>
+  <!-- Extract -->
+  <section id="tab-extract" class="tab active">
+    <label id="drop" class="drop">
+      <input id="file" type="file" accept="image/*,application/pdf,.pdf" multiple hidden>
+      <strong>Drop invoices here</strong>
+      <span class="hint-desktop">or click to choose: PDFs or images (JPG, PNG, WebP, TIFF), several at once is fine</span>
+      <span class="hint-touch">Tap to choose PDFs or images</span>
+    </label>
+    <label class="camera-btn" for="camera">Take a photo</label>
+    <input id="camera" type="file" accept="image/*" capture="environment" hidden>
+    <div id="queue"></div>
+  </section>
+
+  <!-- History / review queue -->
+  <section id="tab-history" class="tab">
+    <div class="toolbar">
+      <input id="search" type="search" placeholder="Search vendor, number, any text…">
+      <select id="status-filter" aria-label="Status">
+        <option value="">All</option>
+        <option value="needs_review">Needs review</option>
+        <option value="validated">Validated</option>
+        <option value="queued,processing">In progress</option>
+        <option value="error">Errors</option>
+      </select>
+      <button id="export-all" class="secondary">Export JSON</button>
+    </div>
+    <table id="history">
+      <thead><tr><th>#</th><th>File</th><th>Vendor</th><th>Number</th><th>Date</th><th class="num">Total</th><th class="num">Conf.</th><th>Status</th></tr></thead>
+      <tbody></tbody>
+    </table>
+    <p id="history-empty" class="muted" hidden>Nothing here.</p>
+  </section>
+
+  <!-- Settings -->
+  <section id="tab-settings" class="tab">
+    <form id="settings">
+      <fieldset>
+        <legend>Extraction model (stage 4)</legend>
+        <label class="radio"><input type="radio" name="provider" value="openai_compatible"> Local / OpenAI-compatible <small>(llama.cpp, vLLM, Ollama, LM Studio)</small></label>
+        <label class="radio"><input type="radio" name="provider" value="anthropic"> Anthropic (Claude)</label>
+      </fieldset>
+
+      <fieldset data-provider="openai_compatible">
+        <legend>OpenAI-compatible endpoint</legend>
+        <label>Base URL <input name="openai_base_url" placeholder="http://192.168.100.21:8080/v1"></label>
+        <label>Model <input name="openai_model" placeholder="Qwen3-VL-8B-Instruct"></label>
+        <label>API key <small>(optional for local)</small> <input name="openai_api_key" type="password" autocomplete="off"></label>
+        <label>Structured output
+          <select name="openai_response_format">
+            <option value="json_schema">json_schema (constrained decoding: llama.cpp, vLLM, Ollama, LM Studio)</option>
+            <option value="json_object">json_object (JSON mode, schema in prompt)</option>
+            <option value="none">none (schema in prompt only)</option>
+          </select>
+        </label>
+        <label>Max output tokens <input name="openai_max_tokens" type="number" min="512"></label>
+      </fieldset>
+
+      <fieldset data-provider="anthropic">
+        <legend>Anthropic</legend>
+        <label>API key <input name="anthropic_api_key" type="password" autocomplete="off"></label>
+        <label>Model <input name="anthropic_model" list="claude-models"></label>
+        <datalist id="claude-models">
+          <option value="claude-opus-5-5"><option value="claude-sonnet-5-5"><option value="claude-haiku-5-5"><option value="claude-fable-5-2">
+        </datalist>
+        <label>Effort
+          <select name="anthropic_effort">
+            <option>low</option><option>medium</option><option>high</option><option>xhigh</option><option>max</option>
+          </select>
+        </label>
+        <label>Base URL <small>(blank = api.anthropic.com)</small> <input name="anthropic_base_url"></label>
+      </fieldset>
+
+      <fieldset>
+        <legend>OCR and layout (stage 3)</legend>
+        <p class="small muted" style="margin:0">Digital PDF pages are read natively. Scans and photos go through OCR so every field can be traced to a box on the page.</p>
+        <label>Backend
+          <select name="ocr_backend">
+            <option value="service">PaddleOCR-VL pipeline service (layout, tables, boxes)</option>
+            <option value="vl">PaddleOCR-VL server directly (text only, no boxes)</option>
+            <option value="none">None (model reads page images only)</option>
+          </select>
+        </label>
+        <label>OCR service URL <input name="ocr_service_url" placeholder="http://192.168.100.21:8091"></label>
+        <label>PaddleOCR-VL base URL <small>(backend "vl")</small> <input name="ocr_vl_base_url" placeholder="http://192.168.100.21:8082/v1"></label>
+        <label>PaddleOCR-VL model <input name="ocr_vl_model"></label>
+      </fieldset>
+
+      <fieldset>
+        <legend>Verification (stage 5)</legend>
+        <label>Review threshold <small>mandatory fields below this confidence go to review (0-1)</small>
+          <input name="review_threshold" type="number" min="0" max="1" step="0.05"></label>
+      </fieldset>
+
+      <fieldset>
+        <legend>General</legend>
+        <label>Parallel extractions (workers) <small>jobs running at once; start with 1 on one GPU</small>
+          <input name="workers" type="number" min="1" max="32"></label>
+        <label>Max images per model request <input name="max_images_per_request" type="number" min="0" max="16"></label>
+        <label>Max image side (px) <input name="max_image_side" type="number" min="512"></label>
+        <label>Request timeout (s) <input name="request_timeout" type="number" min="10"></label>
+      </fieldset>
+      <fieldset>
+        <legend>PDFs (stage 2)</legend>
+        <label>Digital pages send
+          <select name="pdf_digital_mode">
+            <option value="text">layout text only (fastest)</option>
+            <option value="text+image">layout text + page image</option>
+          </select>
+        </label>
+        <label>Fallback render DPI <small>scans use their own resolution, 150-300</small> <input name="pdf_dpi" type="number" min="72" max="400"></label>
+        <label>Max pages per PDF <input name="pdf_max_pages" type="number" min="1"></label>
+      </fieldset>
+      <fieldset>
+        <legend>Queue and storage</legend>
+        <div id="queue-info" class="small"></div>
+      </fieldset>
+      <div class="row"><button type="submit">Save settings</button><span id="settings-msg" class="muted"></span></div>
+    </form>
+  </section>
+</main>
+
+<!-- Review dialog: document left, fields right -->
+<dialog id="detail">
+  <div class="detail-head">
+    <h2 id="d-title"></h2>
+    <span id="d-status" class="status"></span>
+    <a id="d-open" class="icon-link" target="_blank" rel="noopener">Original</a>
+    <button class="icon" data-close aria-label="Close">✕</button>
+  </div>
+  <div class="pane-switch" role="tablist">
+    <button data-pane="json" class="active" role="tab">Fields</button>
+    <button data-pane="doc" role="tab">Document</button>
+  </div>
+  <div class="detail-body">
+    <div class="d-image" id="d-view"></div>
+    <div class="d-json">
+      <div class="subtabs" role="tablist">
+        <button data-sub="fields" class="active">Fields</button>
+        <button data-sub="json">JSON</button>
+      </div>
+      <div id="d-meta" class="muted small"></div>
+      <div id="d-error" class="error" hidden></div>
+      <div id="d-sub-fields" class="sub active">
+        <ul id="d-issues" class="issues"></ul>
+        <div id="d-form"></div>
+      </div>
+      <div id="d-sub-json" class="sub">
+        <textarea id="d-editor" spellcheck="false"></textarea>
+        <details id="d-raw-wrap"><summary>Raw model output</summary><pre id="d-raw"></pre></details>
+      </div>
+      <div class="row actions-bar">
+        <button id="d-save">Save</button>
+        <button id="d-approve" class="approve">Approve</button>
+        <button id="d-copy" class="secondary">Copy</button>
+        <button id="d-download" class="secondary">Download</button>
+        <button id="d-reextract" class="secondary">Re-extract</button>
+        <span class="spacer"></span>
+        <button id="d-delete" class="danger">Delete</button>
+      </div>
+    </div>
+  </div>
+</dialog>
+
+<div id="toast" role="status"></div>
+<script src="/static/app.js"></script>
+</body>
+</html>
