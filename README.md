@@ -25,9 +25,15 @@ uncertain goes to a human review queue.
 | Piece | Host | Start |
 |---|---|---|
 | App (API, UI, embedded workers) + PostgreSQL + Kafka | rpi5, Docker (one compose stack) | `docker compose up -d --build` |
-| Qwen3-VL-8B (stage 4) | PC, llama-server `:8080` (GGUF + mmproj, needs the API key) | GPU monitor / `start-server.ps1` with the Qwen3-VL preset |
-| PaddleOCR-VL 1.6 (stage 3 recognition) | PC, llama-server `:8082` | `.\start-paddleocr-vl.ps1` |
-| OCR service (stage 3 layout + orchestration) | PC `:8091` | `.\start-ocr-service.ps1 -BindHost 0.0.0.0` |
+| Qwen3-VL-8B (stage 4) | PC, llama-server `:8083` (GGUF + mmproj, LAN, needs the API key) | GPU monitor → **Invoice** tab |
+| PaddleOCR-VL 1.6 (stage 3 recognition) | PC, llama-server `:8082` (local only) | GPU monitor → Invoice tab (or `.\start-paddleocr-vl.ps1`) |
+| OCR service (stage 3 layout + orchestration) | PC `:8091` (LAN) | GPU monitor → Invoice tab (or `.\start-ocr-service.ps1 -BindHost 0.0.0.0`) |
+
+The GPU monitor's Invoice tab (http://192.168.100.21:8090/#invoice) starts/stops the three GPU-side parts
+together, each on its own port next to the main llama-server (8080, the Pi apps' server), and shows the
+`.env` lines for the app. Settings: `llama.cpp\invoice-stack.json`. Logs: `llama.cpp\invoice-*.log`.
+Measured 2026-11-30: Qwen3-VL Q8 at 32k uses 14.1 GB, PaddleOCR-VL 2.1 GB on the XTX; a scanned one-page
+invoice takes ~30 s end to end, a digital one ~16 s.
 
 The GPU is an AMD RX 7900 XTX, so inference is llama.cpp (Vulkan) with GGUF models instead of
 vLLM/Transformers; the app only speaks the OpenAI-compatible API, so either works. Qwen3-VL-8B
@@ -75,6 +81,9 @@ reading order and boxes (fractions of the page), tables keep rows/cells. `OCR_BA
 the PaddleOCR-VL pipeline (PP-DocLayout + PaddleOCR-VL via llama-server); `vl` calls PaddleOCR-VL
 directly (text only, no boxes); `none` sends page images only. OCR failures fall back to image-only
 with a warning instead of failing the job.
+The representation is saved as soon as OCR finishes. Re-extracting the same file (same SHA-256)
+reuses every page that was OCR'd successfully and only re-OCRs pages that failed; both model passes
+always run again together (a failed run keeps no half-finished extraction).
 
 **4 Extraction** (`app/extraction.py`, `schema.py`, `providers.py`): pass 1 = header, parties, VAT
 breakdown, totals; pass 2 = line items, chunked by pages (~12k chars) and merged. The model copies

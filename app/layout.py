@@ -156,10 +156,21 @@ def _ocr_vl(image: bytes, number: int, cfg: dict) -> dict:
 _BACKENDS = {"service": _ocr_service, "vl": _ocr_vl}
 
 
-def build(pages: list, cfg: dict) -> tuple[dict, list[dict]]:
-    """Representation for all pages + warnings (OCR failures). `pages` are documents.Page objects."""
+_OCR_SOURCE = {"service": "paddleocr", "vl": "vl"}
+
+
+def build(pages: list, cfg: dict, previous: dict | None = None) -> tuple[dict, list[dict]]:
+    """Representation for all pages + warnings (OCR failures). `pages` are documents.Page objects.
+
+    `previous` is the representation saved by an earlier run on the *same file* (the caller checks the
+    SHA-256). Its pages OCR'd successfully with the current backend are reused; pages whose OCR failed
+    (or that were read as images only) are OCR'd again. Digital pages are always re-read natively (fast)."""
     backend = cfg.get("ocr_backend") or "none"
     out, warnings = [], []
+    reusable = {}
+    if previous and previous.get("ocr_backend") == backend and backend in _OCR_SOURCE:
+        reusable = {pg["page"]: pg for pg in previous.get("pages", [])
+                    if pg.get("source") == _OCR_SOURCE[backend] and pg.get("blocks")}
     for p in pages:
         base = {"page": p.number, "kind": p.kind, "width": round(p.width, 1), "height": round(p.height, 1),
                 "orientation": p.orientation, "quality": p.quality or None}
@@ -169,6 +180,11 @@ def build(pages: list, cfg: dict) -> tuple[dict, list[dict]]:
         fn = _BACKENDS.get(backend)
         if fn is None or p.image is None:
             out.append({**base, "source": "image", "blocks": [], "words": []})
+            continue
+        prev = reusable.get(p.number)
+        if prev:   # OCR'd successfully by an earlier run on the same file: don't redo the slow part
+            out.append({**base, **{k: prev[k] for k in ("source", "blocks", "words", "orientation", "ocr_model") if k in prev},
+                        "reused": True})
             continue
         try:
             res = fn(p.image, p.number, cfg)

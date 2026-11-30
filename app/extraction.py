@@ -196,12 +196,19 @@ def assemble(header: dict, items: list[dict], document: dict) -> tuple[dict, dic
 # ---------------------------------------------------------------- job
 
 def _summaries(pages: list[Page], document: dict) -> list[dict]:
-    src = {pg["page"]: pg.get("source") for pg in document.get("pages", [])}
-    return [{**p.summary(), "source": src.get(p.number)} for p in pages]
+    src = {pg["page"]: pg for pg in document.get("pages", [])}
+    return [{**p.summary(), "source": (src.get(p.number) or {}).get("source"),
+             **({"ocr_reused": True} if (src.get(p.number) or {}).get("reused") else {})} for p in pages]
 
 
-def run(file_bytes: bytes, mime: str, cfg: dict, invoice: dict, on_stage=lambda s: None) -> dict:
-    """Stages 2-5 for one file. Returns everything save_result needs."""
+def run(file_bytes: bytes, mime: str, cfg: dict, invoice: dict, on_stage=lambda s: None,
+        previous_document: dict | None = None, on_document=lambda d: None) -> dict:
+    """Stages 2-5 for one file. Returns everything save_result needs.
+
+    Retries: the OCR result (stage 3, the slow part for scans) is handed to `on_document` as soon as it
+    exists, so it survives a later failure; a re-run on the same file passes it back as
+    `previous_document` and only redoes pages whose OCR failed. Both model passes always run again
+    together: half-finished extractions are never kept."""
     t = time.perf_counter()
 
     on_stage("preprocessing")
@@ -213,7 +220,12 @@ def run(file_bytes: bytes, mime: str, cfg: dict, invoice: dict, on_stage=lambda 
 
     t = time.perf_counter()
     on_stage("ocr")
-    document, ocr_warnings = layout.build(pages, cfg)
+    sha = invoice.get("sha256") or ingest.sha256(file_bytes)
+    if previous_document and previous_document.get("sha256") != sha:
+        previous_document = None   # a different file: nothing to reuse
+    document, ocr_warnings = layout.build(pages, cfg, previous_document)
+    document["sha256"] = sha
+    on_document(document)
     metrics.stage_done("ocr", t)
 
     t = time.perf_counter()
@@ -271,7 +283,8 @@ def process_invoice(invoice_id: int, job_id: str | None = None) -> dict | None:
         data = storage.read(inv["image_path"])
         if inv.get("sha256") and ingest.sha256(data) != inv["sha256"]:
             raise ExtractionError("Stored file does not match its SHA-256 (corrupted on disk)")
-        out = run(data, inv["mime_type"], cfg, inv, on_stage)
+        out = run(data, inv["mime_type"], cfg, inv, on_stage, previous_document=inv.get("document"),
+                  on_document=lambda d: db.save_document(invoice_id, d))
         if job_id and db.job_id(invoice_id) != job_id:
             raise Stopped()
         db.save_result(invoice_id, status=out["validation"]["status"], data=out["data"], sources=out["sources"],

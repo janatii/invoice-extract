@@ -296,6 +296,13 @@ def save_result(invoice_id: int, *, status: str, data: dict, sources: dict, vali
         )
 
 
+def save_document(invoice_id: int, document: dict) -> None:
+    """Checkpoint the stage 3 representation (OCR result) as soon as it exists, so a failed
+    extraction doesn't lose it and a re-run can reuse it."""
+    with conn() as c:
+        c.execute("UPDATE invoices SET document_json=?, updated_at=? WHERE id=?", (_j(document), now(), invoice_id))
+
+
 def save_error(invoice_id: int, *, error: str, provider: str | None, model: str | None,
                duration_ms: int, raw_output: str | None, pages: list | None = None) -> None:
     """Record a failure but keep earlier (or hand-edited) data: such rows go back to review."""
