@@ -14,31 +14,37 @@ EMBEDDED_WORKERS = os.getenv("EMBEDDED_WORKERS", "true").lower() in ("1", "true"
 
 # key -> (env var, default)
 FIELDS = {
-    "provider":               ("EXTRACT_PROVIDER", "openai_compatible"),  # anthropic | openai_compatible
-    # Remote: Anthropic / Claude
+    "provider":               ("EXTRACT_PROVIDER", "openai_compatible"),  # openai_compatible | anthropic
+    # Stage 4 model, local (or remote) OpenAI-compatible: llama.cpp server, Ollama, LM Studio, vLLM...
+    "openai_base_url":        ("OPENAI_BASE_URL", "http://localhost:8080/v1"),
+    "openai_api_key":         ("OPENAI_API_KEY", ""),
+    "openai_model":           ("OPENAI_MODEL", "Qwen3-VL-8B-Instruct"),
+    "openai_response_format": ("OPENAI_RESPONSE_FORMAT", "json_schema"),  # json_schema | json_object | none
+    "openai_max_tokens":      ("OPENAI_MAX_TOKENS", "8192"),
+    # Stage 4 model, Anthropic / Claude (optional)
     "anthropic_api_key":      ("ANTHROPIC_API_KEY", ""),
     "anthropic_model":        ("ANTHROPIC_MODEL", "claude-opus-5-5"),
     "anthropic_effort":       ("ANTHROPIC_EFFORT", "medium"),             # low | medium | high | xhigh | max
     "anthropic_base_url":     ("ANTHROPIC_BASE_URL", ""),
-    # Local (or remote) OpenAI-compatible: llama.cpp server, Ollama, LM Studio, vLLM, OpenRouter...
-    "openai_base_url":        ("OPENAI_BASE_URL", "http://localhost:8081/v1"),
-    "openai_api_key":         ("OPENAI_API_KEY", ""),
-    "openai_model":           ("OPENAI_MODEL", "NuExtract-2.0-2B"),
-    "openai_prompt_style":    ("OPENAI_PROMPT_STYLE", "nuextract"),       # nuextract | generic
-    "openai_response_format": ("OPENAI_RESPONSE_FORMAT", "json_schema"),  # json_schema | json_object | none
-    "openai_max_tokens":      ("OPENAI_MAX_TOKENS", "8192"),
+    # Stage 3: document understanding (OCR + layout) for scanned pages and photos
+    "ocr_backend":            ("OCR_BACKEND", "none"),       # service | vl | none
+    "ocr_service_url":        ("OCR_SERVICE_URL", "http://localhost:8091"),   # ocr_service/ (PaddleOCR-VL pipeline)
+    "ocr_vl_base_url":        ("OCR_VL_BASE_URL", "http://localhost:8082/v1"),  # PaddleOCR-VL llama-server (text only)
+    "ocr_vl_model":           ("OCR_VL_MODEL", "PaddleOCR-VL-1.6"),
     # Queue (Kafka) and parallelism
-    "workers":                 ("EXTRACT_WORKERS", "2"),       # max extractions running at once
+    "workers":                 ("EXTRACT_WORKERS", "1"),       # max extractions running at once
     "kafka_bootstrap_servers": ("KAFKA_BOOTSTRAP_SERVERS", "localhost:9092"),
     "kafka_topic":             ("KAFKA_TOPIC", "invoice-extract"),
     "kafka_group":             ("KAFKA_GROUP", "invoice-extract-workers"),
-    # Shared
+    # Stages 1-2: ingestion and preprocessing
     "max_image_side":         ("MAX_IMAGE_SIDE", "2000"),
-    # PDFs (routing is per page: digital text vs scanned image)
-    "pdf_dpi":                ("PDF_DPI", "200"),                         # render DPI for scanned pages
-    "pdf_digital_mode":       ("PDF_DIGITAL_MODE", "text"),               # text | text+image
+    "pdf_dpi":                ("PDF_DPI", "200"),            # fallback render DPI; scans use their own resolution (150-300)
+    "pdf_digital_mode":       ("PDF_DIGITAL_MODE", "text"),  # text | text+image
     "pdf_max_pages":          ("PDF_MAX_PAGES", "20"),
+    "max_images_per_request": ("MAX_IMAGES_PER_REQUEST", "4"),
     "request_timeout":        ("REQUEST_TIMEOUT", "300"),
+    # Stage 5: verification
+    "review_threshold":       ("REVIEW_THRESHOLD", "0.6"),   # mandatory field confidence below this -> review
 }
 
 

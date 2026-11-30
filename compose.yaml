@@ -1,9 +1,29 @@
 # Invoice Extract in Docker (built on the target host, e.g. rpi5):
 #   git clone <repo> && cd invoice-extract
-#   cp .env.example .env        # then edit: OPENAI_BASE_URL must be a LAN address, not localhost
+#   cp .env.example .env        # then edit: model/OCR URLs must be LAN addresses, set POSTGRES_PASSWORD
 #   docker compose up -d --build
-# UI on http://<host>:8010. SQLite + uploads live in ./data (gitignored; copy it over to keep history).
+# UI on http://<host>:8010, Prometheus metrics on /metrics.
+#
+# Services: app (API + UI + embedded workers) and PostgreSQL. Kafka runs separately
+# (~/containers/kafka); the models (Qwen3-VL, PaddleOCR-VL) and the OCR service run on the GPU PC.
+# Uploaded originals live in ./data/uploads; the database in the `pgdata` volume.
 services:
+  postgres:
+    image: postgres:17-alpine
+    container_name: invoice-extract-db
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: invoices
+      POSTGRES_USER: invoice
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U invoice -d invoices"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
   app:
     build: .
     image: invoice-extract:latest
@@ -12,6 +32,10 @@ services:
     env_file: .env
     environment:
       DATA_DIR: /data
+      DATABASE_URL: postgresql://invoice:${POSTGRES_PASSWORD}@postgres:5432/invoices
+    depends_on:
+      postgres:
+        condition: service_healthy
     ports:
       - "8010:8010"
     volumes:
@@ -22,13 +46,20 @@ services:
   worker:
     profiles: [workers]
     image: invoice-extract:latest
-    depends_on: [app]
+    depends_on:
+      postgres:
+        condition: service_healthy
     restart: unless-stopped
     command: ["python", "-m", "app.worker"]
     env_file: .env
     environment:
       DATA_DIR: /data
+      DATABASE_URL: postgresql://invoice:${POSTGRES_PASSWORD}@postgres:5432/invoices
+      WORKER_METRICS_PORT: "9100"
     volumes:
       - ./data:/data
     healthcheck:
       disable: true
+
+volumes:
+  pgdata:

@@ -11,6 +11,7 @@ Settings page takes effect without a restart.
 import argparse
 import json
 import logging
+import os
 import signal
 import threading
 import time
@@ -65,7 +66,7 @@ class Worker(threading.Thread):
                     self.busy_with = int(job["invoice_id"])
                     log.info("%s: invoice %s (partition %d, offset %d)", self.name, self.busy_with,
                              msg.partition(), msg.offset())
-                    process_invoice(self.busy_with)
+                    process_invoice(self.busy_with, job.get("job_id"))
                 except Exception:
                     log.exception("%s: job failed: %r", self.name, msg.value())
                 finally:
@@ -142,6 +143,10 @@ def main():
     args = ap.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
     db.init()
+    port = int(os.getenv("WORKER_METRICS_PORT") or 0)
+    if port:
+        from prometheus_client import start_http_server
+        start_http_server(port)
     pool = WorkerPool(args.workers)
     pool.start()
     done = threading.Event()

@@ -1,112 +1,168 @@
 # Invoice Extract
 
-Upload invoice/receipt images or PDFs → structured JSON, stored in SQLite. Uploads go onto a Kafka
-queue. A pool of workers (configurable count = max extractions at once) runs the AI model:
+French and English invoices (PDF or photo) → validated, evidence-backed JSON. Five stages, no
+supplier templates: OCR reads the document, the LLM interprets it, Python checks it, and anything
+uncertain goes to a human review queue.
 
-- **Local (default): NuExtract 2.0 2B** on llama-server (`start-nuextract.ps1`, port 8081). Any other
-  OpenAI-compatible vision server works too (Ollama, LM Studio, vLLM) with prompt style `generic`.
-- **Anthropic (Claude)**: `claude-opus-5-5` by default, with structured outputs.
+```
+ 1 INGESTION        FastAPI upload · type from bytes · integrity · SHA-256 duplicates · metadata
+        │           → original stored (data/uploads), row queued, Kafka job with a processing id
+ 2 PREPROCESSING    PyMuPDF, per page: digital → native text, word boxes, tables
+        │           scanned → rendered at its own resolution (150-300 dpi) · quality + orientation
+ 3 UNDERSTANDING    scans/photos → PaddleOCR-VL 1.6 pipeline: blocks, reading order, tables, boxes
+        │           → one id-tagged representation for every page ([p1-b3], [p1-t1] rows r0, r1...)
+ 4 EXTRACTION       Qwen3-VL-8B-Instruct, strict JSON schema (constrained decoding), two passes:
+        │           header + totals, then line items in page-aware chunks · values as printed + ids
+        │           → Python normalizes (1 250,50 € → 1250.5, 15/03/2026 → 2026-03-15) and keeps both
+ 5 VERIFICATION     evidence · arithmetic · VAT rules · tax ids · duplicates · currency · dates
+        │           → confidence per field → validated | needs_review
+        ▼
+    PostgreSQL · API · review queue (corrections stored for evaluation / fine-tuning)
+```
+
+## Where things run
+
+| Piece | Host | Start |
+|---|---|---|
+| App (API, UI, embedded workers) + PostgreSQL | rpi5, Docker | `docker compose up -d --build` |
+| Kafka | rpi5 `~/containers/kafka`, `192.168.100.133:9092` | `kafka/compose.yaml` |
+| Qwen3-VL-8B (stage 4) | PC, llama-server `:8080` (GGUF + mmproj, needs the API key) | GPU monitor / `start-server.ps1` with the Qwen3-VL preset |
+| PaddleOCR-VL 1.6 (stage 3 recognition) | PC, llama-server `:8082` | `.\start-paddleocr-vl.ps1` |
+| OCR service (stage 3 layout + orchestration) | PC `:8091` | `.\start-ocr-service.ps1 -BindHost 0.0.0.0` |
+
+The GPU is an AMD RX 7900 XTX, so inference is llama.cpp (Vulkan) with GGUF models instead of
+vLLM/Transformers; the app only speaks the OpenAI-compatible API, so either works. Qwen3-VL-8B
+(Q4-Q8, ~5-9 GB) and PaddleOCR-VL (~1-2 GB) fit on the 24 GB card together. Start with 1 worker
+(`EXTRACT_WORKERS=1`) and measure before raising it.
 
 ## Run
 
-```powershell
-cd C:\Users\janatii\invoice-extract
-.\start-nuextract.ps1        # model server (4 slots); separate window
-.\run.ps1                    # app + embedded workers on 0.0.0.0:8010
-```
-
-- Public: https://invoices.janatii.net (NPM proxy host 22 on rpi4, access list `janati`: password required).
-- LAN: http://192.168.100.21:8010 (**no login**). Port 8000 is avoided: NPM host 21 (`agg.janatii.net`, no auth) points at PC:8000.
-
-Kafka runs on the Pi 5: `~/containers/kafka` on `192.168.100.133:9092` (single-node KRaft,
-`kafka/compose.yaml`). Set in `.env` (`KAFKA_BOOTSTRAP_SERVERS`).
-
-Fresh setup: `python -m venv .venv; .venv\Scripts\pip install -r requirements.txt; copy .env.example .env`.
-
-## Docker (rpi5)
-
-Built on the target host from the repo (`Dockerfile`, `compose.yaml`; base image `python:3.12-slim`, multi-arch):
-
+**rpi5 (Docker):**
 ```bash
-git clone <repo> invoice-extract && cd invoice-extract
-cp .env.example .env     # OPENAI_BASE_URL=http://192.168.100.21:8081/v1, KAFKA_BOOTSTRAP_SERVERS=192.168.100.115:9092
+git pull && cp -n .env.example .env   # set POSTGRES_PASSWORD, OPENAI_API_KEY (llama-server key), URLs
 docker compose up -d --build
+# one-off, to bring over the old SQLite history (copy the PC's data/ folder next to compose.yaml first):
+docker compose run --rm app python -m app.migrate_sqlite /data/invoices.db
 ```
+UI on `http://<rpi5>:8010`; point the NPM proxy host at it. Settings saved in the UI override `.env`
+(a migrated database brings the PC's saved settings along: check the model and OCR URLs in Settings).
 
-- Data: `./data` is mounted at `/data` (`DATA_DIR`). It is gitignored; to keep history, copy `data/` from the PC.
-- Model server: on the PC, run `.\start-nuextract.ps1 -BindHost 0.0.0.0` so the Pi can reach it (allow port 8081 in the Windows firewall).
-- Settings saved in the UI override `.env`. If you copied `data/`, the saved Base URL is `localhost:...`, so change it in Settings to the PC's LAN address.
-- Separate workers: set `EMBEDDED_WORKERS=false`, then run `docker compose --profile workers up -d --scale worker=2`.
-- Behind NPM: point the proxy host at `<rpi5>:8010`.
-
-## Pipeline
-
+**PC (stage 3 OCR, once):**
+```powershell
+python -m venv ocr_service\.venv; ocr_service\.venv\Scripts\pip install -r ocr_service\requirements.txt
+.\start-paddleocr-vl.ps1                       # window 1 (add -Device none for CPU)
+.\start-ocr-service.ps1 -BindHost 0.0.0.0      # window 2; first run downloads the layout model
 ```
-upload ─▶ FastAPI: save file, row status=queued ─▶ Kafka topic "invoice-extract" (N partitions)
-                                                          │  consumer group, 1 job per worker at a time
-                                                          ▼
-                       worker: split into pages ─▶ route each page ─▶ model ─▶ merge ─▶ SQLite (ok/error)
-```
+Allow ports 8080/8091 from the rpi5 in the Windows firewall.
 
-**Per-page routing** (`app/documents.py`):
+**Local development (PC, SQLite):** `.\run.ps1` (app on :8010, data in `data/`).
 
-| Input | Detected as | Sent to the model |
-|---|---|---|
-| JPG/PNG/WebP/TIFF | `image` | the image (photos never have a text layer) |
-| PDF page with < 50 chars of text | `scanned` | page rendered at `PDF_DPI` (200) |
-| PDF page that is one full-page image + an invisible OCR layer (GlyphLess font or render-mode-3 text) | `scanned_ocr` | rendered page; the OCR text is ignored (it can hold 0/O, 1/l errors) |
-| PDF page with a real text layer | `digital` | layout-preserving text (`get_text(sort=True)`), plus the page image if `PDF_DIGITAL_MODE=text+image` |
+## Stages in detail
 
-The decision is made per page, so mixed PDFs (digital pages + scanned attachments) are handled.
-Local models get one request per page and the results are merged: header fields come from the first
-page that has them, totals/taxes from the last, line items are concatenated, and the currency comes
-from the page with the total. Claude gets all pages in one request.
+**1 Ingestion** (`app/ingest.py`, `main.py`): the type comes from the bytes. PDFs must open, not be
+password-protected, have 1..`PDF_MAX_PAGES` pages that all load; images must decode. Repaired PDFs
+are accepted with a warning. An identical file (same SHA-256) is rejected as a duplicate (pass
+`?allow_duplicates=true` to force). Each queued job carries a processing id; re-extracting issues a
+new one and workers skip stale messages. `attempts` counts runs.
 
-**NuExtract specifics:** it takes a template (`NUEXTRACT_TEMPLATE` in `app/schema.py`) instead of
-instructions. The app sends it as `chat_template_kwargs.template`, so llama-server must run with
-`--jinja`. Temperature is 0. Its output is normalized to the same JSON shape as Claude's (numbers
-parsed, currency symbols → ISO codes). NuExtract has no `confidence` field, so that comes back `null`.
+**2 Preprocessing** (`app/documents.py`): each page is `digital` (native text, word boxes, tables
+via `find_tables`), `scanned`, or `scanned_ocr` (scan with an invisible OCR layer, re-read by our OCR).
+Scans are rendered at the embedded image's resolution clamped to 150-300 dpi. Rendered pages and
+photos get blur (Laplacian variance), contrast (1st-99th percentile) and resolution flags; text
+direction is recorded.
 
-**Parallelism:** `workers` (Settings page, or `EXTRACT_WORKERS`) sets how many extractions run at once.
-The topic gets that many partitions, and Kafka gives each partition to only one consumer in the group,
-so the cap holds even with extra worker processes (`python -m app.worker`, also from another machine
-with `EMBEDDED_WORKERS=false` on the web app). Changes apply within ~5 s without a restart. Keep
-llama-server's slots (`-Slots`) ≥ workers, or requests just wait inside the model server.
-Partitions can only grow: lowering workers leaves extra partitions, which the remaining workers share.
+**3 Understanding** (`app/layout.py`, `ocr_service/`): every page becomes blocks with ids, type,
+reading order and boxes (fractions of the page), tables keep rows/cells. `OCR_BACKEND=service` uses
+the PaddleOCR-VL pipeline (PP-DocLayout + PaddleOCR-VL via llama-server); `vl` calls PaddleOCR-VL
+directly (text only, no boxes); `none` sends page images only. OCR failures fall back to image-only
+with a warning instead of failing the job.
 
-Measured (6 test documents, NuExtract Q8 on the 7900 XTX): 1 worker 36 s, 4 workers 18 s; 5–9 s per document.
+**4 Extraction** (`app/extraction.py`, `schema.py`, `providers.py`): pass 1 = header, parties, VAT
+breakdown, totals; pass 2 = line items, chunked by pages (~12k chars) and merged. The model copies
+values exactly as printed and cites block ids (`p1-b3`, `p1-t1:r2`, `p2-image`); constrained output
+via `response_format: json_schema`. Python resolves ids to page + box (word-level on digital pages)
+and normalizes numbers/dates/currencies. `sources[path] = {original_value, normalized_value,
+evidence}`; `data` has the normalized values.
 
-## Files
+**5 Verification** (`app/verification.py`), deterministic:
 
-| File | Purpose |
+| Check | Severity on failure |
 |---|---|
-| `app/documents.py` | Upload → pages; digital/scanned/scanned_ocr detection |
-| `app/extraction.py` | Job: route pages, call provider, merge, save |
-| `app/providers.py` | Claude + OpenAI-compatible (NuExtract / generic prompt styles) |
-| `app/schema.py` | JSON schema, Claude prompt, NuExtract template, normalization, page merge |
-| `app/kafka_queue.py` | Topic management, producer (round-robin over partitions) |
-| `app/worker.py` | Worker pool (Kafka consumers), auto-scales to the `workers` setting |
-| `app/db.py` | SQLite: `invoices` (status queued/processing/ok/error, pages_json) and `settings` |
-| `app/main.py` | REST API, starts embedded workers |
-| `kafka/compose.yaml` | Kafka broker (deployed on rpi5) |
+| line: qty × unit price (− discount %/amount) = amount | error |
+| sum of lines = subtotal (or subtotal + discount, or total for TTC lines) | error |
+| VAT per rate: base × rate = amount (base from the invoice, the subtotal, or lines at that rate) | error |
+| VAT bases add up to the subtotal | warning |
+| total = subtotal (− discount) (+ shipping) + VAT; exemptions (293 B, autoliquidation, reverse charge) | error |
+| amount due = total − paid | warning |
+| VAT rate is valid for the supplier's country (FR, MA, GB, BE, DE, ES, IT, ...) | warning |
+| supplier SIREN/SIRET (Luhn), FR VAT key, EU/UK VAT formats, ICE | error (customer: warning) |
+| same invoice number from the same supplier already stored | error |
+| amounts printed in another currency than the invoice currency | error |
+| mandatory fields (number, date, supplier, total) · unreadable/future/inverted dates | error / warning |
+| vendor and customer with the same tax id | error |
+| value not found in the document text (misread or invented) | warning |
+| page blurry / low contrast / low resolution, OCR failed, PDF repaired | warning |
+
+Arithmetic accepts any valid formula within a rounding tolerance (a cent per summed term or 0.2 %).
+Field confidence = evidence (matched in cited block 0.9, elsewhere 0.75, unverifiable 0.55, not found
+0.3) ± checks it took part in − page quality. `validated` needs no errors and every mandatory field
+≥ `REVIEW_THRESHOLD` (0.6); otherwise `needs_review`.
+
+**Human review** (UI → Review tab): document on the left with highlighted source boxes, fields with
+confidence and the printed value on the right, validation issues on top. Save re-runs the checks;
+Approve marks the invoice `validated`. Every change is stored in `corrections` (model value vs.
+corrected value, reviewer from the proxy's basic-auth user): `GET /api/corrections`.
 
 ## API
 
 | Method | Path | |
 |---|---|---|
-| POST | `/api/extract` | multipart `files` (images/PDFs) → 202 + records with status `queued` |
-| GET | `/api/invoices?q=` / `?ids=1,2` | list/search, or poll specific jobs |
-| GET | `/api/invoices/{id}` | full record incl. `data` (invoice JSON) and `pages` (routing) |
-| PUT | `/api/invoices/{id}` | replace `data` with corrected JSON |
-| POST | `/api/invoices/{id}/reextract` | queue again with the current model |
-| DELETE | `/api/invoices/{id}` | delete record + file |
-| GET | `/api/invoices/{id}/image` | original file |
-| GET | `/api/queue` | workers, running/queued counts, Kafka health |
-| GET/PUT | `/api/settings` | config (keys masked; Kafka settings are env-only) |
+| POST | `/api/extract[?allow_duplicates=true]` | multipart `files` → per file: queued record, or `rejected`/`duplicate` |
+| GET | `/api/invoices?q=&status=needs_review` / `?ids=1,2` | list/search/poll |
+| GET | `/api/invoices/{id}` | `data`, `sources` (original/normalized/evidence), `validation`, `document`, `pages` |
+| PUT | `/api/invoices/{id}` | `{"data": {...}}` reviewer edits → checks re-run, corrections logged |
+| POST | `/api/invoices/{id}/approve` | mark validated |
+| POST | `/api/invoices/{id}/reextract` | new processing id, queued again |
+| DELETE | `/api/invoices/{id}` | record + file + corrections |
+| GET | `/api/invoices/{id}/image`, `/page/{n}` | original file, PNG page render |
+| GET | `/api/corrections[?invoice_id=]` | human corrections dataset |
+| GET | `/api/queue` | workers, status counts, Kafka health, database |
+| GET/PUT | `/api/settings` | config (keys masked; Kafka/database are env-only) |
+| GET | `/metrics` | Prometheus: jobs by outcome, job and per-stage durations, uploads, reviews |
+
+## Tests
+
+```powershell
+.venv\Scripts\pip install -r requirements-dev.txt
+.venv\Scripts\python -m pytest                    # SQLite
+$env:TEST_PG=1; .venv\Scripts\python -m pytest    # throwaway PostgreSQL
+$env:OCR_SERVICE_URL="http://127.0.0.1:8091"; .venv\Scripts\python -m pytest tests\test_ocr_live.py
+```
+Synthetic French invoices (digital, scanned, blurry photo) and a fake model that cites real block ids.
+
+## Files
+
+| File | Purpose |
+|---|---|
+| `app/ingest.py` | Stage 1: type, integrity, SHA-256, metadata |
+| `app/documents.py` | Stage 2: page kinds, adaptive render DPI, quality, orientation |
+| `app/layout.py` | Stage 3: native/OCR layout representation, prompt text, evidence lookup |
+| `app/extraction.py` | Stage 4 orchestration: two passes, chunking, evidence + normalization, job runner |
+| `app/schema.py` | Data model, extraction schemas and prompts, FR/EN normalization |
+| `app/providers.py` | OpenAI-compatible (llama.cpp/vLLM/...) and Anthropic calls |
+| `app/verification.py` | Stage 5: checks, tax ids, confidence, review decision |
+| `app/db.py` | PostgreSQL (DATABASE_URL) or SQLite: invoices, corrections, settings |
+| `app/storage.py` | Original-file storage (local folder; MinIO/S3 would implement the same interface) |
+| `app/metrics.py` | Prometheus metrics |
+| `app/migrate_sqlite.py` | One-off SQLite → PostgreSQL copy |
+| `app/kafka_queue.py`, `app/worker.py` | Kafka producer and auto-scaling consumer pool |
+| `ocr_service/server.py` | PaddleOCR-VL pipeline as an HTTP service (runs on the GPU PC) |
 
 ## Notes
 
-- Delivery is at-least-once: a worker commits its Kafka offset only after the job is saved. If a worker
-  dies mid-job, the job is redone (jobs are idempotent). Crashed workers leave the group after 15 s.
-- API keys saved in the UI are stored in plain text in `data/invoices.db`.
-- The app has no auth of its own: nginx basic auth protects the public URL, and anyone on the LAN can use port 8010 directly. Kafka is a plain-text listener open to the LAN.
+- Kafka stays the queue (instead of Redis/Celery) and the uploads folder stays the file store
+  (behind `storage.py`, so MinIO can be added if several machines need the files).
+- Delivery is at-least-once; workers commit the Kafka offset after saving, jobs are idempotent.
+- API keys saved in the UI are stored in plain text in the database.
+- The app has no auth of its own: nginx basic auth protects the public URL; anyone on the LAN can
+  reach port 8010, Kafka and the PC's model/OCR ports.

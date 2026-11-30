@@ -102,8 +102,10 @@ def _producer_partitions(producer: Producer) -> int:
     return n
 
 
-def enqueue(invoice_ids: list[int]) -> dict[int, str | None]:
-    """Publish one job per invoice. Returns {invoice_id: error or None}."""
+def enqueue(jobs: dict[int, str]) -> dict[int, str | None]:
+    """Publish one job per invoice ({invoice_id: processing id}). Returns {invoice_id: error or None}.
+    Workers skip messages whose processing id no longer matches the invoice (re-queued since)."""
+    invoice_ids = list(jobs)
     results: dict[int, str | None] = {}
     if not invoice_ids:
         return results
@@ -117,7 +119,7 @@ def enqueue(invoice_ids: list[int]) -> dict[int, str | None]:
         results[invoice_id] = None if err is None else f"Queue error: {err}"
 
     for iid in invoice_ids:
-        payload = json.dumps({"invoice_id": iid, "queued_at": time.time()}).encode()
+        payload = json.dumps({"invoice_id": iid, "job_id": jobs[iid], "queued_at": time.time()}).encode()
         try:
             producer.produce(topic(), payload, key=str(iid), partition=next(_rr) % nparts,
                              on_delivery=lambda err, msg, iid=iid: on_delivery(err, msg, iid))

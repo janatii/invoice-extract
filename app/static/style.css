@@ -165,3 +165,65 @@ pre { white-space: pre-wrap; font-size: 12px; background: var(--code-bg); paddin
   .d-json .row .spacer { display: none; }
   #d-delete { flex-basis: 100%; }
 }
+
+/* ---------------------------------------------------------------- pipeline / review UI */
+:root { --hl: #f59e0b; }
+.count { display: inline-block; min-width: 18px; padding: 0 5px; border-radius: 999px; background: var(--warn); color: #fff; font-size: 11px; line-height: 18px; text-align: center; }
+.status.validated { color: var(--ok); } .status.needs_review { color: var(--warn); }
+.status.rejected, .status.duplicate { color: var(--err); }
+.conf { display: inline-block; min-width: 26px; padding: 0 5px; border-radius: 4px; font-size: 11px; font-weight: 600; line-height: 17px; text-align: center; font-variant-numeric: tabular-nums; }
+.conf.good { background: color-mix(in srgb, var(--ok) 18%, transparent); color: var(--ok); }
+.conf.mid { background: color-mix(in srgb, var(--warn) 20%, transparent); color: var(--warn); }
+.conf.bad { background: color-mix(in srgb, var(--err) 18%, transparent); color: var(--err); }
+button.approve { background: var(--ok); color: #fff; }
+#d-status { font-size: 12px; margin-right: 8px; }
+
+.subtabs { display: flex; gap: 4px; }
+.subtabs button { background: none; color: var(--muted); border: 0; padding: 4px 10px; }
+.subtabs button.active { background: var(--bg); color: var(--text); font-weight: 600; }
+.sub { display: none; min-height: 0; } .sub.active { display: flex; flex-direction: column; gap: 10px; flex: 1; overflow: auto; }
+#d-sub-json.active { overflow: hidden; }
+
+.issues { list-style: none; margin: 0; padding: 0; display: grid; gap: 4px; }
+.issues li { padding: 6px 10px; border-radius: 6px; font-size: 13px; cursor: pointer; border-left: 3px solid; }
+.issues li.sev-error { border-color: var(--err); background: color-mix(in srgb, var(--err) 8%, transparent); }
+.issues li.sev-warning { border-color: var(--warn); background: color-mix(in srgb, var(--warn) 8%, transparent); }
+.issues li.sev-info { border-color: var(--line); color: var(--muted); }
+.issues .sev { font-size: 11px; font-weight: 700; text-transform: uppercase; margin-right: 4px; }
+
+.fsec h3 { font-size: 13px; margin: 6px 0; color: var(--muted); text-transform: uppercase; letter-spacing: .03em; }
+.grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); gap: 8px 12px; }
+label.f { display: grid; gap: 2px; font-size: 12px; min-width: 0; }
+label.f .lbl { color: var(--muted); display: flex; gap: 6px; align-items: center; }
+label.f .ctl { display: flex; gap: 4px; }
+label.f input, label.f select { width: 100%; min-width: 0; }
+label.f .orig { color: var(--muted); font-size: 11px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.flagged input, .flagged select, td.flagged input { border-color: var(--err); }
+tr.flagged td { background: color-mix(in srgb, var(--err) 6%, transparent); }
+button.locate { background: var(--panel); color: var(--muted); border: 1px solid var(--line); padding: 2px 8px; }
+button.locate:hover { color: var(--hl); border-color: var(--hl); }
+
+.tbl-wrap { overflow-x: auto; }
+table.edit { border: 1px solid var(--line); }
+table.edit th, table.edit td { padding: 2px 3px; max-width: none; }
+table.edit td input { width: 100%; min-width: 60px; padding: 3px 6px; font-size: 12.5px; }
+table.edit td:nth-child(2) input { min-width: 180px; }
+table.edit td.tight { width: 1%; white-space: nowrap; }
+table.edit tbody tr { cursor: default; } table.edit tbody tr:hover { background: none; }
+.add-row { margin-top: 6px; font-size: 12px; padding: 3px 10px; }
+
+.pg { position: relative; width: 100%; max-width: 900px; }
+.pg img { width: 100%; display: block; }
+.hl-layer { position: absolute; inset: 0; pointer-events: none; }
+.hl { position: absolute; border: 2px solid var(--hl); background: color-mix(in srgb, var(--hl) 22%, transparent); border-radius: 3px; animation: hl-pulse 1.2s ease-out 2; }
+.hl.page-only { inset: 0; background: none; border-style: dashed; }
+@keyframes hl-pulse { 0% { box-shadow: 0 0 0 0 color-mix(in srgb, var(--hl) 60%, transparent); } 100% { box-shadow: 0 0 0 10px transparent; } }
+.d-json { overflow: hidden; }
+.actions-bar { padding-top: 6px; border-top: 1px solid var(--line); }
+
+@media (max-width: 760px) {
+  nav { grid-template-columns: repeat(4, 1fr); }
+  .c-conf { display: none; }
+  .grid { grid-template-columns: 1fr; }
+  .d-json .row.actions-bar button { flex: 1 1 calc(33% - 8px); }
+}

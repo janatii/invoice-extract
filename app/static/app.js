@@ -11,18 +11,19 @@ async function api(path, opts = {}) {
   }
   return r.json();
 }
+const putJSON = (path, body) => api(path, { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
 
 function toast(msg) {
   const t = $("#toast");
   t.textContent = msg;
   t.classList.add("show");
   clearTimeout(toast._t);
-  toast._t = setTimeout(() => t.classList.remove("show"), 2200);
+  toast._t = setTimeout(() => t.classList.remove("show"), 2400);
 }
 
 function money(v, cur) {
   if (v == null) return "";
-  try { return new Intl.NumberFormat(undefined, { style: "currency", currency: cur || "USD" }).format(v); }
+  try { return new Intl.NumberFormat(undefined, { style: "currency", currency: cur || "EUR" }).format(v); }
   catch { return `${v} ${cur || ""}`.trim(); }
 }
 
@@ -34,21 +35,30 @@ function download(name, obj) {
   URL.revokeObjectURL(a.href);
 }
 
+const STATUS_LABEL = { needs_review: "needs review", validated: "validated", ok: "ok (unverified)" };
+const statusText = (inv) => inv.status === "processing" && inv.stage ? `processing · ${inv.stage}` : (STATUS_LABEL[inv.status] || inv.status);
+const statusBadge = (inv) => `<span class="status ${esc(inv.status)}">${esc(statusText(inv))}${inv.edited ? " · edited" : ""}</span>`;
+const confClass = (c) => (c == null ? "" : c >= 0.8 ? "good" : c >= 0.6 ? "mid" : "bad");
+const confPill = (c) => (c == null ? "" : `<span class="conf ${confClass(c)}" title="confidence">${Math.round(c * 100)}</span>`);
+
 // ---------------------------------------------------------------- tabs
-$$("nav button").forEach((b) => b.addEventListener("click", () => showTab(b.dataset.tab)));
-function showTab(name) {
-  $$("nav button").forEach((b) => b.classList.toggle("active", b.dataset.tab === name));
+$$("nav button").forEach((b) => b.addEventListener("click", () => showTab(b.dataset.tab, b)));
+function showTab(name, btn) {
+  $$("nav button").forEach((b) => b.classList.toggle("active", b === btn || (!btn && b.dataset.tab === name)));
   $$(".tab").forEach((t) => t.classList.toggle("active", t.id === `tab-${name}`));
-  if (name === "history") loadHistory();
+  if (name === "history") {
+    if (btn && btn.dataset.filter !== undefined) $("#status-filter").value = btn.dataset.filter;
+    loadHistory();
+  }
   if (name === "settings") loadSettings();
 }
 
-// ---------------------------------------------------------------- model badge
+// ---------------------------------------------------------------- badges
 async function refreshBadge() {
   const s = await api("/api/settings");
-  $("#model-badge").textContent = s.provider === "anthropic"
-    ? `Claude · ${s.anthropic_model}`
-    : `Local · ${s.openai_model} @ ${s.openai_base_url.replace(/^https?:\/\//, "")}`;
+  const ex = s.provider === "anthropic" ? `Claude · ${s.anthropic_model}` : `${s.openai_model}`;
+  const ocr = { service: "PaddleOCR-VL", vl: "PaddleOCR-VL (text)", none: "no OCR" }[s.ocr_backend] || s.ocr_backend;
+  $("#model-badge").textContent = `${ex} · ${ocr}`;
 }
 
 // ---------------------------------------------------------------- extract
@@ -72,7 +82,7 @@ const cards = new Map(); // invoice id -> card element (cards waiting for a resu
 
 async function handleFiles(list) {
   const files = [...list].filter(accepted);
-  if (!files.length) return toast("Only images and PDFs are supported");
+  if (!files.length) return toast("Only PDFs and images are supported");
   const els = files.map((f) => {
     const card = document.createElement("div");
     card.className = "card";
@@ -83,7 +93,6 @@ async function handleFiles(list) {
     $("#queue").prepend(card);
     return card;
   });
-  // All files in one request; the server queues one Kafka job per image and returns at once.
   const fd = new FormData();
   files.forEach((f) => fd.append("files", f));
   try {
@@ -116,12 +125,13 @@ async function pollCards() {
 
 function summary(inv) {
   if (inv.status === "queued") return "Waiting for a free worker…";
-  if (inv.status === "processing") return "Extracting…";
-  if (inv.status !== "ok") return esc(inv.error || "Failed");
+  if (inv.status === "processing") return { preprocessing: "Reading pages…", ocr: "OCR and layout…", extracting: "Extracting fields…", verifying: "Checking…" }[inv.stage] || "Starting…";
+  if (["error", "rejected", "duplicate"].includes(inv.status)) return esc(inv.error || "Failed");
   const parts = [inv.vendor_name, inv.invoice_number && `#${inv.invoice_number}`, inv.invoice_date, money(inv.total, inv.currency)].filter(Boolean);
-  const secs = (inv.pages?.length > 1 ? ` · ${inv.pages.length} pages` : "") +
-    (inv.duration_ms ? ` · ${(inv.duration_ms / 1000).toFixed(1)}s` : "");
-  return esc(parts.join(" · ") || "No fields found") + `<span class="small">${secs}</span>`;
+  const v = inv.validation;
+  const issues = v ? ` · ${v.errors} error${v.errors === 1 ? "" : "s"}, ${v.warnings} warning${v.warnings === 1 ? "" : "s"}` : "";
+  const secs = (inv.duration_ms ? ` · ${(inv.duration_ms / 1000).toFixed(1)}s` : "");
+  return esc(parts.join(" · ") || "No fields found") + `<span class="small">${issues}${secs}</span>`;
 }
 
 function renderCard(card, inv) {
@@ -130,31 +140,38 @@ function renderCard(card, inv) {
   if (pdfThumb && inv.id && inv.mime_type === "application/pdf")
     pdfThumb.outerHTML = `<img src="/api/invoices/${inv.id}/page/1?dpi=40" alt="">`;
   const a = $(".actions", card);
-  a.innerHTML = `<span class="status ${inv.status}">${inv.status}</span> `;
-  if (inv.id && !PENDING.has(inv.status)) {
+  a.innerHTML = statusBadge(inv) + " ";
+  const target = inv.id || inv.duplicate_of;
+  if (target && !PENDING.has(inv.status)) {
     const btn = document.createElement("button");
     btn.className = "secondary";
-    btn.textContent = inv.status === "ok" ? "View JSON" : "Details";
-    btn.onclick = () => openDetail(inv.id, (updated) => renderCard(card, updated));
+    btn.textContent = inv.status === "duplicate" ? `Open #${target}` : inv.status === "needs_review" ? "Review" : "Open";
+    btn.onclick = () => openDetail(target, (updated) => inv.id && renderCard(card, updated));
     a.append(btn);
   }
 }
 
-// ---------------------------------------------------------------- history
+// ---------------------------------------------------------------- history / review queue
 let searchTimer;
 $("#search").addEventListener("input", () => { clearTimeout(searchTimer); searchTimer = setTimeout(loadHistory, 250); });
+$("#status-filter").addEventListener("change", loadHistory);
 
 async function loadHistory() {
   const q = $("#search").value.trim();
-  const rows = await api(`/api/invoices${q ? `?q=${encodeURIComponent(q)}` : ""}`);
+  const status = $("#status-filter").value;
+  const params = new URLSearchParams();
+  if (q) params.set("q", q);
+  if (status) params.set("status", status);
+  const rows = await api(`/api/invoices?${params}`);
   $("#history-empty").hidden = rows.length > 0;
   $("#history tbody").innerHTML = rows.map((r) => `
     <tr data-id="${r.id}">
       <td class="c-id">${r.id}</td><td class="c-file" title="${esc(r.filename)}">${esc(r.filename)}</td>
       <td class="c-vendor">${esc(r.vendor_name) || '<span class="muted">No vendor</span>'}</td>
       <td class="c-number">${esc(r.invoice_number)}</td><td class="c-date">${esc(r.invoice_date)}</td>
-      <td class="c-total num">${esc(money(r.total, r.currency))}</td><td class="c-model small">${esc(r.model)}</td>
-      <td class="c-status"><span class="status ${r.status}">${r.status}${r.edited ? " · edited" : ""}</span></td>
+      <td class="c-total num">${esc(money(r.total, r.currency))}</td>
+      <td class="c-conf num">${confPill(r.confidence)}</td>
+      <td class="c-status">${statusBadge(r)}</td>
     </tr>`).join("");
   $$("#history tbody tr").forEach((tr) => tr.addEventListener("click", () => openDetail(+tr.dataset.id, loadHistory)));
   clearTimeout(loadHistory._t);
@@ -163,21 +180,27 @@ async function loadHistory() {
 }
 
 $("#export-all").addEventListener("click", async () => {
-  const rows = await api("/api/invoices?limit=10000");
-  const full = await Promise.all(rows.filter((r) => r.status === "ok").map((r) => api(`/api/invoices/${r.id}`)));
-  download("invoices.json", full.map((r) => ({ id: r.id, filename: r.filename, created_at: r.created_at, ...r.data })));
+  const status = $("#status-filter").value || "validated,needs_review,ok";
+  const rows = await api(`/api/invoices?limit=10000&status=${encodeURIComponent(status)}`);
+  const full = await Promise.all(rows.map((r) => api(`/api/invoices/${r.id}`)));
+  download("invoices.json", full.map((r) => ({ id: r.id, filename: r.filename, status: r.status, confidence: r.confidence, ...r.data })));
 });
 
-// ---------------------------------------------------------------- detail dialog
+// ---------------------------------------------------------------- review dialog
 const dlg = $("#detail");
 let current = null, onChange = null;
 $("[data-close]", dlg).onclick = () => dlg.close();
-// On phones the detail view shows one pane at a time.
 function showPane(name) {
   dlg.dataset.pane = name;
   $$(".pane-switch button", dlg).forEach((b) => b.classList.toggle("active", b.dataset.pane === name));
 }
 $$(".pane-switch button", dlg).forEach((b) => (b.onclick = () => showPane(b.dataset.pane)));
+function showSub(name) {
+  $$(".subtabs button", dlg).forEach((b) => b.classList.toggle("active", b.dataset.sub === name));
+  $$(".sub", dlg).forEach((s) => s.classList.toggle("active", s.id === `d-sub-${name}`));
+  if (name === "json") $("#d-editor").value = JSON.stringify(collectForm(), null, 2);
+}
+$$(".subtabs button", dlg).forEach((b) => (b.onclick = () => showSub(b.dataset.sub)));
 dlg.addEventListener("click", (e) => { if (e.target === dlg) dlg.close(); });
 
 async function openDetail(id, cb) {
@@ -185,49 +208,242 @@ async function openDetail(id, cb) {
   current = await api(`/api/invoices/${id}`);
   fillDetail();
   showPane("json");
+  showSub("fields");
   dlg.showModal();
+}
+
+function renderPages(inv) {
+  const view = $("#d-view");
+  const key = `${inv.id}:${inv.created_at}`;
+  if (view.dataset.key === key) return;
+  view.dataset.key = key;
+  const src = `/api/invoices/${inv.id}/image`;
+  const n = inv.page_count || 1;
+  const imgs = inv.mime_type === "application/pdf"
+    ? Array.from({ length: n }, (_, i) => [i + 1, `/api/invoices/${inv.id}/page/${i + 1}?dpi=130`])
+    : [[1, src]];
+  view.innerHTML = imgs.map(([p, url]) =>
+    `<div class="pg" data-page="${p}"><img src="${url}" alt="Page ${p}" loading="lazy"><div class="hl-layer"></div></div>`).join("");
 }
 
 function fillDetail() {
   const inv = current;
   $("#d-title").textContent = `#${inv.id} · ${inv.filename}`;
-  const src = `/api/invoices/${inv.id}/image?t=${encodeURIComponent(inv.created_at)}`;
-  const view = $("#d-view");
-  if (view.dataset.src !== src) {
-    view.dataset.src = src;
-    // PDFs as rendered page images: works everywhere, including mobile browsers without inline PDF.
-    view.innerHTML = inv.mime_type === "application/pdf"
-      ? Array.from({ length: inv.page_count || 1 }, (_, i) =>
-          `<img src="/api/invoices/${inv.id}/page/${i + 1}" alt="Page ${i + 1}" loading="lazy">`).join("")
-      : `<img src="${src}" alt="">`;
-  }
+  $("#d-status").outerHTML = `<span id="d-status">${statusBadge(inv)}</span>`;
+  $("#d-open").href = `/api/invoices/${inv.id}/image`;
+  renderPages(inv);
+  const v = inv.validation || {};
   const tok = inv.input_tokens != null ? ` · ${inv.input_tokens} in / ${inv.output_tokens} out tokens` : "";
-  $("#d-open").href = src;
-  const pages = inv.pages ? ` · ${inv.pages.map((p) => `p${p.page}: ${p.kind}`).join(", ")}` : "";
-  $("#d-meta").textContent = `${inv.provider || ""} · ${inv.model || ""} · ${inv.duration_ms ?? "?"} ms${tok}${pages}${inv.edited ? " · edited by hand" : ""}`;
+  const pages = inv.pages ? ` · ${inv.pages.map((p) => `p${p.page}: ${p.kind}${p.source ? "/" + p.source : ""}`).join(", ")}` : "";
+  const reviewed = inv.reviewed_at ? ` · approved by ${inv.reviewed_by || "?"} ${inv.reviewed_at.slice(0, 16).replace("T", " ")}` : "";
+  $("#d-meta").innerHTML = `${esc(inv.model || "")} · ${inv.duration_ms ?? "?"} ms${esc(tok)}${esc(pages)}` +
+    (v.confidence != null ? ` · confidence ${confPill(v.confidence)}` : "") + esc(reviewed);
   $("#d-error").hidden = !inv.error;
   $("#d-error").textContent = inv.error || "";
-  $("#d-editor").value = inv.data ? JSON.stringify(inv.data, null, 2) : "";
+  renderIssues(v.issues || []);
+  renderForm(inv);
   $("#d-raw").textContent = inv.raw_output || "";
   $("#d-raw-wrap").hidden = !inv.raw_output;
+  const busy = PENDING.has(inv.status);
+  $("#d-save").disabled = busy || !inv.data;
+  $("#d-approve").disabled = busy || !inv.data || inv.status === "validated";
+}
+
+function renderIssues(issues) {
+  const ul = $("#d-issues");
+  ul.innerHTML = issues.map((i, k) =>
+    `<li class="sev-${esc(i.severity)}" data-k="${k}"><span class="sev">${esc(i.severity)}</span> ${esc(i.message)}</li>`).join("");
+  $$("li", ul).forEach((li) => (li.onclick = () => {
+    const i = issues[+li.dataset.k];
+    const f = (i.fields || [])[0];
+    if (f) focusField(f);
+    else if (i.page) scrollToPage(i.page);
+  }));
+}
+
+// ---- form
+const DOC_FIELDS = [["document_type", "Type"], ["invoice_number", "Invoice number"], ["invoice_date", "Invoice date"],
+  ["due_date", "Due date"], ["purchase_order", "PO number"], ["currency", "Currency"], ["language", "Language"]];
+const PARTY_FIELDS = [["name", "Name"], ["address", "Address"], ["tax_id", "Tax id (SIREN/SIRET/ICE)"],
+  ["vat_number", "VAT number"], ["email", "Email"], ["phone", "Phone"], ["iban", "IBAN"]];
+const AMOUNT_FIELDS = [["subtotal", "Subtotal (HT)"], ["discount", "Discount"], ["shipping", "Shipping"],
+  ["total", "Total (TTC)"], ["amount_paid", "Amount paid"], ["amount_due", "Amount due"]];
+const OTHER_FIELDS = [["payment_terms", "Payment terms"], ["payment_details", "Payment details"], ["notes", "Notes"]];
+const NUMERIC = new Set(["subtotal", "discount", "shipping", "total", "amount_paid", "amount_due", "rate", "base", "amount",
+  "quantity", "unit_price", "tax_rate"]);
+const TAX_COLS = [["label", "Label"], ["rate", "Rate %"], ["base", "Base"], ["amount", "Amount"]];
+const ITEM_COLS = [["reference", "Ref."], ["description", "Description"], ["quantity", "Qty"], ["unit", "Unit"],
+  ["unit_price", "Unit price"], ["discount", "Disc."], ["tax_rate", "VAT %"], ["amount", "Amount"]];
+
+function fieldMeta(path) {
+  const v = current.validation || {};
+  const src = (current.sources || {})[path];
+  const flagged = (v.issues || []).some((i) => i.severity !== "info" && (i.fields || []).includes(path));
+  return { conf: (v.field_confidence || {})[path], src, flagged, ev: (v.evidence || {})[path] };
+}
+
+function inputRow(path, label, value) {
+  const m = fieldMeta(path);
+  const orig = m.src && typeof m.src.original_value === "string" && String(m.src.original_value) !== String(value ?? "")
+    ? `<span class="orig" title="printed on the invoice">“${esc(m.src.original_value)}”</span>` : "";
+  const locate = m.src && (m.src.evidence || []).length ? `<button type="button" class="locate" data-path="${esc(path)}" title="Show on the document">⌖</button>` : "";
+  const key = path.split(".").pop();
+  const input = path === "document_type"
+    ? `<select data-path="${path}">${["invoice", "receipt", "credit_note", "quote", "other"].map((t) => `<option ${t === value ? "selected" : ""}>${t}</option>`).join("")}</select>`
+    : `<input data-path="${esc(path)}" ${NUMERIC.has(key) ? 'inputmode="decimal" data-num="1"' : ""} value="${esc(value ?? "")}">`;
+  return `<label class="f ${m.flagged ? "flagged" : ""}"><span class="lbl">${esc(label)} ${confPill(m.conf)}</span>
+    <span class="ctl">${input}${locate}</span>${orig}</label>`;
+}
+
+function tableRows(kind, rows, cols) {
+  const head = `<tr>${cols.map(([, l]) => `<th>${esc(l)}</th>`).join("")}<th></th><th></th></tr>`;
+  const body = rows.map((r, i) => {
+    const path = `${kind}[${i}]`;
+    const m = kind === "line_items" ? fieldMeta(path) : { conf: null, flagged: false };
+    const locate = kind === "line_items" && m.src && (m.src.evidence || []).length
+      ? `<button type="button" class="locate" data-path="${path}" title="Show on the document">⌖</button>` : "";
+    return `<tr class="${m.flagged ? "flagged" : ""}">${cols.map(([k]) => {
+      const cm = kind === "taxes" ? fieldMeta(`${path}.${k}`) : {};
+      return `<td class="${cm.flagged ? "flagged" : ""}"><input data-row="${kind}" data-key="${k}" ${NUMERIC.has(k) ? 'inputmode="decimal" data-num="1"' : ""} value="${esc(r[k] ?? "")}"></td>`;
+    }).join("")}<td class="tight">${confPill(m.conf)}${locate}</td><td class="tight"><button type="button" class="icon rm" title="Remove row">✕</button></td></tr>`;
+  }).join("");
+  return `<div class="tbl-wrap"><table class="edit" data-kind="${kind}"><thead>${head}</thead><tbody>${body}</tbody></table></div>
+    <button type="button" class="secondary add-row" data-kind="${kind}">+ Add row</button>`;
+}
+
+function renderForm(inv) {
+  const d = inv.data;
+  const f = $("#d-form");
+  if (!d) { f.innerHTML = `<p class="muted">No extracted data yet.</p>`; return; }
+  const sec = (title, html) => `<section class="fsec"><h3>${esc(title)}</h3>${html}</section>`;
+  const fields = (list, prefix = "") => `<div class="grid">${list.map(([k, l]) =>
+    inputRow(prefix + k, l, prefix ? (d[prefix.slice(0, -1)] || {})[k] : d[k])).join("")}</div>`;
+  f.innerHTML =
+    sec("Document", fields(DOC_FIELDS)) +
+    sec("Supplier", fields(PARTY_FIELDS, "vendor.")) +
+    sec("Customer", fields(PARTY_FIELDS, "customer.")) +
+    sec("Line items", tableRows("line_items", d.line_items || [], ITEM_COLS)) +
+    sec("VAT breakdown", tableRows("taxes", d.taxes || [], TAX_COLS)) +
+    sec("Totals", fields(AMOUNT_FIELDS)) +
+    sec("Payment", fields(OTHER_FIELDS));
+  $$(".locate", f).forEach((b) => (b.onclick = (e) => { e.preventDefault(); showEvidence(b.dataset.path); }));
+  $$("input[data-path], select[data-path]", f).forEach((el) => el.addEventListener("focus", () => showEvidence(el.dataset.path, false)));
+  $$(".rm", f).forEach((b) => (b.onclick = () => b.closest("tr").remove()));
+  $$(".add-row", f).forEach((b) => (b.onclick = () => {
+    const kind = b.dataset.kind;
+    const cols = kind === "taxes" ? TAX_COLS : ITEM_COLS;
+    const tmp = document.createElement("tbody");
+    tmp.innerHTML = tableRows(kind, [{}], cols).match(/<tbody>([\s\S]*)<\/tbody>/)[1];
+    const tr = tmp.firstElementChild;
+    $(".rm", tr).onclick = () => tr.remove();
+    $(`table[data-kind="${kind}"] tbody`, f).append(tr);
+  }));
+}
+
+function parseNum(s) {
+  s = String(s).trim();
+  if (!s) return null;
+  let t = s.replace(/[^\d,.\-]/g, "");
+  if (t.includes(",") && t.includes(".")) t = t.lastIndexOf(".") > t.lastIndexOf(",") ? t.replace(/,/g, "") : t.replace(/\./g, "").replace(",", ".");
+  else if (t.includes(",")) t = t.replace(",", ".");
+  const n = Number(t);
+  return Number.isFinite(n) ? n : s;
+}
+
+function collectForm() {
+  const d = structuredClone(current.data || {});
+  $$("#d-form input[data-path], #d-form select[data-path]").forEach((el) => {
+    const parts = el.dataset.path.split(".");
+    const raw = el.value;
+    const val = el.dataset.num ? parseNum(raw) : (raw.trim() === "" ? null : raw.trim());
+    if (parts.length === 2) { d[parts[0]] = d[parts[0]] || {}; d[parts[0]][parts[1]] = val; }
+    else d[parts[0]] = val;
+  });
+  for (const kind of ["line_items", "taxes"]) {
+    d[kind] = $$(`#d-form table[data-kind="${kind}"] tbody tr`).map((tr) => {
+      const row = {};
+      $$("input[data-key]", tr).forEach((el) => {
+        row[el.dataset.key] = el.dataset.num ? parseNum(el.value) : (el.value.trim() === "" ? null : el.value.trim());
+      });
+      return row;
+    }).filter((r) => Object.values(r).some((v) => v !== null));
+  }
+  return d;
+}
+
+// ---- evidence highlighting
+function scrollToPage(page) {
+  const pg = $(`#d-view .pg[data-page="${page}"]`);
+  if (pg) { if (dlg.dataset.pane === "json" && matchMedia("(max-width: 760px)").matches) showPane("doc"); pg.scrollIntoView({ behavior: "smooth", block: "start" }); }
+}
+
+function showEvidence(path, switchPane = true) {
+  $$("#d-view .hl").forEach((h) => h.remove());
+  const src = (current.sources || {})[path];
+  const evs = (src && src.evidence) || [];
+  let first = null;
+  for (const ev of evs) {
+    const pg = $(`#d-view .pg[data-page="${ev.page}"]`);
+    if (!pg) continue;
+    const layer = $(".hl-layer", pg);
+    const box = document.createElement("div");
+    box.className = "hl" + (ev.bbox ? "" : " page-only");
+    if (ev.bbox) {
+      const [x0, y0, x1, y1] = ev.bbox;
+      Object.assign(box.style, { left: `${x0 * 100}%`, top: `${y0 * 100}%`, width: `${(x1 - x0) * 100}%`, height: `${(y1 - y0) * 100}%` });
+    }
+    box.title = ev.text || "";
+    layer.append(box);
+    first = first || box;
+  }
+  if (!first) return;
+  if (switchPane && matchMedia("(max-width: 760px)").matches) showPane("doc");
+  first.scrollIntoView({ behavior: "smooth", block: "center" });
+}
+
+function focusField(path) {
+  showSub("fields");
+  const base = path.replace(/\.\w+$/, "");
+  const el = $(`#d-form input[data-path="${CSS.escape(path)}"], #d-form select[data-path="${CSS.escape(path)}"]`) ||
+    (/^(line_items|taxes)\[\d+\]/.test(path) ? $$(`#d-form table[data-kind="${path.split("[")[0]}"] tbody tr`)[+path.match(/\[(\d+)\]/)[1]] : null);
+  if (el) { el.scrollIntoView({ behavior: "smooth", block: "center" }); (el.focus ? el : $("input", el))?.focus?.(); }
+  showEvidence((current.sources || {})[path] ? path : base, false);
+}
+
+// ---- actions
+async function save(data) {
+  current = await putJSON(`/api/invoices/${current.id}`, { data });
+  fillDetail(); onChange?.(current); refreshQueue(true);
+  return current;
 }
 
 $("#d-save").onclick = async () => {
-  let data;
-  try { data = JSON.parse($("#d-editor").value); } catch (e) { return toast(`Invalid JSON: ${e.message}`); }
-  current = await api(`/api/invoices/${current.id}`, { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify(data) });
-  fillDetail(); onChange?.(current); toast("Saved");
+  try {
+    let data;
+    if ($("#d-sub-json").classList.contains("active")) {
+      try { data = JSON.parse($("#d-editor").value); } catch (e) { return toast(`Invalid JSON: ${e.message}`); }
+    } else data = collectForm();
+    await save(data);
+    toast(current.status === "validated" ? "Saved · all checks pass" : `Saved · ${current.validation?.errors ?? 0} issue(s) left`);
+  } catch (e) { toast(e.message); }
 };
-$("#d-copy").onclick = async () => { await navigator.clipboard.writeText($("#d-editor").value); toast("Copied"); };
-$("#d-download").onclick = () => {
-  try { download(`invoice-${current.id}.json`, JSON.parse($("#d-editor").value)); } catch { toast("Invalid JSON"); }
+$("#d-approve").onclick = async () => {
+  try {
+    const data = $("#d-sub-json").classList.contains("active") ? JSON.parse($("#d-editor").value) : collectForm();
+    if (JSON.stringify(data) !== JSON.stringify(current.data)) await save(data);
+    current = await api(`/api/invoices/${current.id}/approve`, { method: "POST" });
+    fillDetail(); onChange?.(current); refreshQueue(true); toast("Approved");
+  } catch (e) { toast(e.message); }
 };
+$("#d-copy").onclick = async () => { await navigator.clipboard.writeText(JSON.stringify(collectForm(), null, 2)); toast("Copied"); };
+$("#d-download").onclick = () => download(`invoice-${current.id}.json`, { ...collectForm(), _validation: current.validation, _sources: current.sources });
 $("#d-reextract").onclick = async (e) => {
-  e.target.disabled = true; e.target.textContent = "Extracting…";
+  e.target.disabled = true;
   try {
     current = await api(`/api/invoices/${current.id}/reextract`, { method: "POST" });
     while (PENDING.has(current.status) && dlg.open) {
-      e.target.textContent = current.status === "queued" ? "Queued…" : "Extracting…";
+      e.target.textContent = statusText(current);
+      fillDetail();
       await new Promise((r) => setTimeout(r, 1500));
       current = await api(`/api/invoices/${current.id}`);
     }
@@ -262,12 +478,12 @@ async function loadSettings() {
 form.addEventListener("submit", async (e) => {
   e.preventDefault();
   const values = Object.fromEntries(new FormData(form).entries());
-  await api("/api/settings", { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify(values) });
+  await putJSON("/api/settings", values);
   await loadSettings(); await refreshBadge();
   $("#settings-msg").textContent = "Saved."; setTimeout(() => ($("#settings-msg").textContent = ""), 2000);
 });
 
-async function refreshQueue() {
+async function refreshQueue(once = false) {
   try {
     const q = await api("/api/queue");
     const b = $("#queue-badge");
@@ -276,15 +492,19 @@ async function refreshQueue() {
       b.style.color = "var(--err)";
     } else {
       const running = q.pool ? q.pool.busy : q.processing;
-      b.textContent = `${q.workers} workers · ${running} running · ${q.queued} queued`;
+      b.textContent = `${q.workers} worker${q.workers === 1 ? "" : "s"} · ${running} running · ${q.queued} queued`;
       b.style.color = "";
     }
+    const n = q.counts?.needs_review || 0;
+    const rc = $("#review-count");
+    rc.hidden = !n; rc.textContent = n;
     $("#queue-info").innerHTML = `Kafka <code>${esc(q.kafka.bootstrap)}</code>, topic <code>${esc(q.kafka.topic)}</code>` +
       (q.kafka.ok ? `, ${q.kafka.partitions} partitions` : ` · <span style="color:var(--err)">${esc(q.kafka.error)}</span>`) +
+      `<br>Database: ${esc(q.database)}` +
       `<br>Embedded workers: ${q.embedded ? `${q.pool?.running ?? 0} running` : "off (run <code>python -m app.worker</code>)"}` +
       (q.pool?.error ? `<br><span style="color:var(--err)">${esc(q.pool.error)}</span>` : "");
   } catch {}
-  setTimeout(refreshQueue, 3000);
+  if (!once) setTimeout(refreshQueue, 3000);
 }
 
 refreshBadge();

@@ -1,246 +1,296 @@
-"""Invoice JSON schema and extraction prompt shared by all providers."""
+"""Invoice data model, extraction schemas/prompts (stage 4) and normalization.
+
+The model copies values *as printed* and cites where it read them; Python normalizes them
+(French/English numbers, dates, currencies). Each field keeps both:
+
+    sources["total"] = {"original_value": "1 250,50 €", "normalized_value": 1250.5,
+                        "evidence": [{"page": 1, "block": "p1-b12", "bbox": [...], "text": "..."}]}
+
+`data` holds only the normalized values: that is what the API returns and what reviewers edit.
+"""
+import re
+from datetime import date
+
+# ---------------------------------------------------------------- output (normalized) data
+
+PARTY_KEYS = ["name", "address", "tax_id", "vat_number", "email", "phone", "iban"]
+ITEM_KEYS = ["reference", "description", "quantity", "unit", "unit_price", "discount", "tax_rate", "amount"]
+ITEM_NUMBERS = {"quantity", "unit_price", "discount", "tax_rate", "amount"}
+TAX_KEYS = ["label", "rate", "base", "amount"]
+MONEY_FIELDS = ["subtotal", "discount", "shipping", "total", "amount_paid", "amount_due"]
+DATE_FIELDS = ["invoice_date", "due_date"]
+TEXT_FIELDS = ["invoice_number", "purchase_order", "payment_terms", "payment_details", "notes"]
+DOC_TYPES = ["invoice", "receipt", "credit_note", "quote", "other"]
+FIELD_ORDER = ["document_type", "invoice_number", "invoice_date", "due_date", "purchase_order", "currency",
+               "vendor", "customer", "line_items", "subtotal", "taxes", "discount", "shipping", "total",
+               "amount_paid", "amount_due", "payment_terms", "payment_details", "notes", "language"]
 
 
 def _n(t: str) -> dict:
-    """Nullable scalar."""
     return {"anyOf": [{"type": t}, {"type": "null"}]}
 
 
-_PARTY = {
-    "type": "object",
-    "properties": {
-        "name": _n("string"),
-        "address": _n("string"),
-        "tax_id": _n("string"),
-        "email": _n("string"),
-        "phone": _n("string"),
-    },
-    "required": ["name", "address", "tax_id", "email", "phone"],
-    "additionalProperties": False,
-}
+def _obj(props: dict) -> dict:
+    return {"type": "object", "properties": props, "required": list(props), "additionalProperties": False}
 
-_LINE_ITEM = {
-    "type": "object",
-    "properties": {
-        "description": {"type": "string"},
-        "sku": _n("string"),
-        "quantity": _n("number"),
-        "unit": _n("string"),
-        "unit_price": _n("number"),
-        "tax_rate": _n("number"),
-        "amount": _n("number"),
-    },
-    "required": ["description", "sku", "quantity", "unit", "unit_price", "tax_rate", "amount"],
-    "additionalProperties": False,
-}
 
-_TAX = {
-    "type": "object",
-    "properties": {
-        "label": {"type": "string"},
-        "rate": _n("number"),
-        "amount": _n("number"),
-    },
-    "required": ["label", "rate", "amount"],
-    "additionalProperties": False,
-}
+INVOICE_SCHEMA = _obj({  # shape of `data` (served at /api/schema)
+    "document_type": {"type": "string", "enum": DOC_TYPES},
+    "invoice_number": _n("string"), "invoice_date": _n("string"), "due_date": _n("string"),
+    "purchase_order": _n("string"), "currency": _n("string"),
+    "vendor": _obj({k: _n("string") for k in PARTY_KEYS}),
+    "customer": _obj({k: _n("string") for k in PARTY_KEYS}),
+    "line_items": {"type": "array", "items": _obj({
+        "reference": _n("string"), "description": _n("string"), "quantity": _n("number"), "unit": _n("string"),
+        "unit_price": _n("number"), "discount": _n("number"), "tax_rate": _n("number"), "amount": _n("number")})},
+    "subtotal": _n("number"),
+    "taxes": {"type": "array", "items": _obj({"label": _n("string"), "rate": _n("number"),
+                                              "base": _n("number"), "amount": _n("number")})},
+    **{k: _n("number") for k in ["discount", "shipping", "total", "amount_paid", "amount_due"]},
+    "payment_terms": _n("string"), "payment_details": _n("string"), "notes": _n("string"),
+    "language": _n("string"),
+})
 
-INVOICE_SCHEMA = {
-    "type": "object",
-    "properties": {
-        "document_type": {"type": "string", "enum": ["invoice", "receipt", "credit_note", "quote", "other"]},
-        "invoice_number": _n("string"),
-        "invoice_date": _n("string"),
-        "due_date": _n("string"),
-        "purchase_order": _n("string"),
-        "currency": _n("string"),
-        "vendor": _PARTY,
-        "customer": _PARTY,
-        "line_items": {"type": "array", "items": _LINE_ITEM},
-        "subtotal": _n("number"),
-        "taxes": {"type": "array", "items": _TAX},
-        "discount": _n("number"),
-        "shipping": _n("number"),
-        "total": _n("number"),
-        "amount_paid": _n("number"),
-        "amount_due": _n("number"),
-        "payment_terms": _n("string"),
-        "payment_details": _n("string"),
-        "notes": _n("string"),
-        "language": _n("string"),
-        "confidence": {"type": "string", "enum": ["high", "medium", "low"]},
-    },
-    "required": [
-        "document_type", "invoice_number", "invoice_date", "due_date", "purchase_order", "currency",
-        "vendor", "customer", "line_items", "subtotal", "taxes", "discount", "shipping", "total",
-        "amount_paid", "amount_due", "payment_terms", "payment_details", "notes", "language", "confidence",
-    ],
-    "additionalProperties": False,
-}
+# ---------------------------------------------------------------- stage 4 extraction schemas
 
-SYSTEM_PROMPT = """You extract structured data from images of invoices and receipts.
+_SRC = {"type": "array", "items": {"type": "string"}}
+_F = _obj({"value": _n("string"), "source": _SRC})  # value as printed + ids of the blocks it came from
 
-Return a single JSON object that matches the provided schema, and nothing else.
+HEADER_SCHEMA = _obj({
+    "document_type": {"type": "string", "enum": DOC_TYPES},
+    "language": _n("string"),
+    **{k: _F for k in ["invoice_number", "invoice_date", "due_date", "purchase_order", "currency"]},
+    "vendor": _obj({k: _F for k in PARTY_KEYS}),
+    "customer": _obj({k: _F for k in PARTY_KEYS}),
+    "subtotal": _F,
+    "taxes": {"type": "array", "items": _obj({"label": _F, "rate": _F, "base": _F, "amount": _F})},
+    **{k: _F for k in ["discount", "shipping", "total", "amount_paid", "amount_due",
+                       "payment_terms", "payment_details", "notes"]},
+})
+
+ITEMS_SCHEMA = _obj({"line_items": {"type": "array", "items": _obj({
+    **{k: _n("string") for k in ITEM_KEYS}, "source": _SRC})}})
+
+_COMMON_RULES = """The document is given as text blocks tagged with ids like [p1-b3], tables like [p1-t1] whose rows are
+numbered r0 (header row), r1, r2..., and page images. Invoices may be in French or English.
 
 Rules:
-- Copy values as printed; do not invent data. Use null for anything not present or unreadable.
-- Dates: ISO 8601 (YYYY-MM-DD) when the date is unambiguous; otherwise copy it as printed.
-- Money and quantities: plain numbers (no currency symbols or thousands separators; use '.' as the decimal point).
-- currency: ISO 4217 code (e.g. USD, EUR, MAD) inferred from symbols or text.
-- tax_rate / rate: percentage as a number (20 for 20%).
-- vendor is the party issuing the invoice; customer is the party billed.
-- line_items: one entry per printed line, in order.
-- language: ISO 639-1 code of the document's main language.
-- confidence: your overall confidence that the extracted values are correct (low if the image is blurry, cropped or not an invoice)."""
+- Copy every value exactly as printed (keep currency symbols, spaces, commas and units, e.g. "1 250,50 €",
+  "20 %", "15/03/2024"). Do not convert, compute or translate values.
+- Use null for anything that is not printed or not readable. Never guess or invent values.
+- source: the ids where you read the value, e.g. ["p1-b3"], or a table row like ["p1-t1:r2"].
+  For a value read only from a page image with no text block, use ["p2-image"]. Use [] when value is null."""
 
-USER_PROMPT = "Extract the invoice data from this image."
+HEADER_PROMPT = f"""You extract invoice header and totals data.
 
+{_COMMON_RULES}
+- vendor is the party issuing the invoice (supplier, "émetteur", "fournisseur"); customer is the party billed
+  ("client", "facturé à", "bill to").
+- tax_id: company registration id (SIREN, SIRET, ICE, company number...). vat_number: VAT id
+  ("TVA intracommunautaire", "N° TVA", "VAT No"), e.g. FR12345678901.
+- taxes: one entry per VAT/tax line of the tax summary: label, rate, base (taxable amount, "base HT"), amount.
+- subtotal: total before tax ("Total HT", "Subtotal", "Net"); total: amount including tax ("Total TTC", "Total");
+  amount_due: what remains to pay ("Net à payer", "Amount due", "Balance due").
+- document_type: invoice, receipt, credit_note ("avoir"), quote ("devis") or other."""
 
-# ---------------------------------------------------------------- NuExtract 2.0
-# NuExtract takes a template (field -> type) instead of a JSON schema. Types: "verbatim-string"
-# (copied as printed), "string" (may be normalized), "number", "integer", "date-time" (ISO),
-# a list of options = enum, [ {...} ] = array of objects. Missing values come back null / [].
-_NX_PARTY = {"name": "verbatim-string", "address": "verbatim-string", "tax_id": "verbatim-string",
-             "email": "verbatim-string", "phone": "verbatim-string"}
+ITEMS_PROMPT = f"""You extract the line items (products/services billed) of an invoice.
 
-NUEXTRACT_TEMPLATE = {
-    "document_type": ["invoice", "receipt", "credit_note", "quote", "other"],
-    "invoice_number": "verbatim-string",
-    "invoice_date": "date-time",
-    "due_date": "date-time",
-    "purchase_order": "verbatim-string",
-    "currency": "string",
-    "vendor": _NX_PARTY,
-    "customer": _NX_PARTY,
-    "line_items": [{"description": "verbatim-string", "sku": "verbatim-string", "quantity": "number",
-                    "unit": "verbatim-string", "unit_price": "number", "tax_rate": "number",
-                    "amount": "number"}],
-    "subtotal": "number",
-    "taxes": [{"label": "verbatim-string", "rate": "number", "amount": "number"}],
-    "discount": "number",
-    "shipping": "number",
-    "total": "number",
-    "amount_paid": "number",
-    "amount_due": "number",
-    "payment_terms": "verbatim-string",
-    "payment_details": "verbatim-string",
-    "notes": "verbatim-string",
-    "language": "string",
-}
+{_COMMON_RULES}
+- One entry per billed line, in document order. A description continuing on the next row belongs to the same item.
+- Do not include subtotal, total, tax, discount-summary, shipping-summary or carried-forward rows.
+- reference: product code/SKU ("Réf.", "Code"); unit_price: price per unit ("PU HT", "Unit price");
+  discount: line discount as printed ("Remise", e.g. "10 %"); tax_rate: VAT rate of the line;
+  amount: line total ("Montant HT", "Total", "Amount").
+- If the document has no line items, return an empty list."""
 
 
-# ---------------------------------------------------------------- normalization & multi-page merge
-import re  # noqa: E402
+# ---------------------------------------------------------------- normalization
 
-_NUMBER_FIELDS = {"subtotal", "discount", "shipping", "total", "amount_paid", "amount_due"}
-_ITEM_NUMBERS = {"quantity", "unit_price", "tax_rate", "amount"}
-_TAX_NUMBERS = {"rate", "amount"}
-_PARTY_KEYS = list(_PARTY["properties"])
-_CURRENCY_SYMBOLS = {"€": "EUR", "£": "GBP", "¥": "JPY", "₹": "INR", "$": "USD", "US$": "USD",
-                     "DH": "MAD", "DHS": "MAD", "DIRHAM": "MAD", "DIRHAMS": "MAD", "CHF": "CHF",
-                     "FCFA": "XOF", "CFA": "XOF", "R$": "BRL", "C$": "CAD", "A$": "AUD"}
+_CURRENCY_SYMBOLS = {"€": "EUR", "EUR": "EUR", "EURO": "EUR", "EUROS": "EUR", "£": "GBP", "GBP": "GBP",
+                     "$": "USD", "US$": "USD", "USD": "USD", "¥": "JPY", "₹": "INR", "CHF": "CHF",
+                     "DH": "MAD", "DHS": "MAD", "MAD": "MAD", "DIRHAM": "MAD", "DIRHAMS": "MAD",
+                     "FCFA": "XOF", "CFA": "XOF", "R$": "BRL", "C$": "CAD", "CA$": "CAD", "A$": "AUD"}
 
 
-def to_number(v):
-    """'1 234,50 €' / '1,234.50' / '20%' -> float; anything unparseable -> None."""
+def to_number(v, lang: str | None = None):
+    """'1 250,50 €' / '1,234.50' / '20 %' / '(12.00)' -> number; unparseable -> None."""
     if v is None or isinstance(v, bool):
         return None
     if isinstance(v, (int, float)):
         return v
-    s = re.sub(r"[^\d,.\-]", "", str(v))
+    raw = str(v).strip()
+    negative = raw.startswith("(") and raw.endswith(")") or bool(re.match(r"^-|^−", raw)) or raw.endswith("-")
+    s = re.sub(r"[^\d,.]", "", raw)
     if not re.search(r"\d", s):
         return None
     if "," in s and "." in s:
         s = s.replace(",", "") if s.rfind(".") > s.rfind(",") else s.replace(".", "").replace(",", ".")
     elif "," in s:
         head, _, tail = s.rpartition(",")
-        s = f"{head.replace(',', '')}.{tail}" if len(tail) in (1, 2) else s.replace(",", "")
+        # One comma = decimal point ("12,50"), except English "1,234" (thousands); French is always decimal.
+        if s.count(",") == 1 and (len(tail) != 3 or (lang or "").startswith("fr")):
+            s = f"{head}.{tail}"
+        else:
+            s = s.replace(",", "")
+    elif s.count(".") > 1:
+        s = s.replace(".", "")  # 1.250.000
+    elif "." in s and (lang or "").startswith("fr") and re.fullmatch(r"[1-9]\d{0,2}\.\d{3}", s):
+        s = s.replace(".", "")  # French thousands separator: 12.500
     try:
         f = float(s)
     except ValueError:
         return None
-    return int(f) if f.is_integer() and "." not in s else f
+    f = -f if negative else f
+    return int(f) if f.is_integer() and "." not in s else round(f, 6)
 
 
-def _currency(v):
-    if not v:
+def currency_code(v) -> str | None:
+    if v is None:
         return None
     s = str(v).strip().upper()
     if re.fullmatch(r"[A-Z]{3}", s):
         return s
-    return _CURRENCY_SYMBOLS.get(s) or _CURRENCY_SYMBOLS.get(str(v).strip()) or s
+    return _CURRENCY_SYMBOLS.get(s) or _CURRENCY_SYMBOLS.get(str(v).strip()) or None
+
+
+def currency_in_text(text: str | None) -> str | None:
+    """Currency implied by a printed amount ('1 250,50 €' -> EUR)."""
+    if not text:
+        return None
+    t = str(text).upper()
+    for sym in sorted(_CURRENCY_SYMBOLS, key=len, reverse=True):
+        if sym in ("$",):
+            continue
+        if re.search(r"(?<![A-Z])" + re.escape(sym) + r"(?![A-Z])", t):
+            return _CURRENCY_SYMBOLS[sym]
+    return "USD" if "$" in t else None
+
+
+_MONTHS = {
+    "janvier": 1, "janv": 1, "jan": 1, "january": 1, "février": 2, "fevrier": 2, "févr": 2, "fevr": 2,
+    "fév": 2, "fev": 2, "feb": 2, "february": 2, "mars": 3, "mar": 3, "march": 3, "avril": 4, "avr": 4,
+    "apr": 4, "april": 4, "mai": 5, "may": 5, "juin": 6, "jun": 6, "june": 6, "juillet": 7, "juil": 7,
+    "jul": 7, "july": 7, "août": 8, "aout": 8, "aug": 8, "august": 8, "septembre": 9, "sept": 9, "sep": 9,
+    "september": 9, "octobre": 10, "oct": 10, "october": 10, "novembre": 11, "nov": 11, "november": 11,
+    "décembre": 12, "decembre": 12, "déc": 12, "dec": 12, "december": 12,
+}
+
+
+def _mk(y: int, m: int, d: int) -> str | None:
+    if y < 100:
+        y += 2000 if y < 70 else 1900
+    try:
+        return date(y, m, d).isoformat()
+    except ValueError:
+        return None
+
+
+def to_rate(v, lang: str | None = None):
+    """VAT rate as a percentage: '20 %' -> 20, and '0,20' (printed as a fraction) -> 20.
+    No VAT rate is below 1 %, so 0 < x < 1 without a '%' sign means a fraction."""
+    n = to_number(v, lang)
+    if n is not None and 0 < n < 1 and "%" not in str(v):
+        n = round(n * 100, 4)
+        n = int(n) if float(n).is_integer() else n
+    return n
+
+
+def parse_date(v, lang: str | None = None, month_first: bool = False) -> str | None:
+    """French/English printed date -> ISO 8601. Numeric dates are day-first unless month_first
+    (US-style English invoices) or the first number can't be a day."""
+    if v is None:
+        return None
+    s = str(v).strip().lower()
+    m = re.search(r"(\d{4})[-/.](\d{1,2})[-/.](\d{1,2})", s)
+    if m:
+        return _mk(int(m.group(1)), int(m.group(2)), int(m.group(3)))
+    m = re.search(r"(\d{1,2})[-/.](\d{1,2})[-/.](\d{2,4})", s)
+    if m:
+        a, b, y = int(m.group(1)), int(m.group(2)), int(m.group(3))
+        if a > 12:
+            return _mk(y, b, a)
+        if b > 12:
+            return _mk(y, a, b)
+        return _mk(y, a, b) if month_first else _mk(y, b, a)
+    s2 = s.replace("1er", "1").replace(",", " ").replace(".", " ")
+    m = re.search(r"(\d{1,2})(?:st|nd|rd|th)?\s+([a-zéûô]+)\s+(\d{2,4})", s2)  # 15 mars 2024 / 15th March 2024
+    if m and m.group(2) in _MONTHS:
+        return _mk(int(m.group(3)), _MONTHS[m.group(2)], int(m.group(1)))
+    m = re.search(r"([a-zéûô]+)\s+(\d{1,2})(?:st|nd|rd|th)?\s+(\d{2,4})", s2)  # March 15, 2024
+    if m and m.group(1) in _MONTHS:
+        return _mk(int(m.group(3)), _MONTHS[m.group(1)], int(m.group(2)))
+    return None
+
+
+def clean_text(v) -> str | None:
+    if v is None:
+        return None
+    s = re.sub(r"\s+", " ", str(v)).strip()
+    return s or None
 
 
 def _empty(v) -> bool:
     return v is None or v == "" or v == [] or v == {}
 
 
-def _party(v) -> dict:
-    v = v if isinstance(v, dict) else {}
-    return {k: (v.get(k) if not _empty(v.get(k)) else None) for k in _PARTY_KEYS}
-
-
-def _line_item(it: dict) -> dict:
-    item = {**{k: (None if _empty(it.get(k)) else it.get(k)) for k in _LINE_ITEM["properties"]},
-            **{k: to_number(it.get(k)) for k in _ITEM_NUMBERS},
-            "description": str(it.get("description") or "")}
-    # Small models sometimes copy the quantity (or a number) into `unit`; a unit is a word.
-    if item["unit"] is not None and to_number(item["unit"]) is not None and not re.search(r"[A-Za-z]", str(item["unit"])):
-        item["unit"] = None
-    return item
-
-
 def normalize(data: dict) -> dict:
-    """Coerce any provider's output to the INVOICE_SCHEMA shape (all keys present, numbers numeric)."""
+    """Coerce any (possibly hand-edited or legacy) invoice JSON to the INVOICE_SCHEMA shape."""
     d = data if isinstance(data, dict) else {}
     out = {}
-    for key in INVOICE_SCHEMA["properties"]:
+    for key in FIELD_ORDER:
         v = d.get(key)
         if key in ("vendor", "customer"):
-            v = _party(v)
+            v = v if isinstance(v, dict) else {}
+            v = {k: clean_text(v.get(k)) for k in PARTY_KEYS}
         elif key == "line_items":
             items = v if isinstance(v, list) else []
-            v = [_line_item(it) for it in items if isinstance(it, dict) and any(not _empty(x) for x in it.values())]
+            v = []
+            for it in items:
+                if not isinstance(it, dict) or all(_empty(x) for x in it.values()):
+                    continue
+                it = {**it, "reference": it.get("reference", it.get("sku"))}  # legacy key
+                v.append({k: (to_rate(it.get(k)) if k == "tax_rate" else
+                              to_number(it.get(k)) if k in ITEM_NUMBERS else clean_text(it.get(k)))
+                          for k in ITEM_KEYS})
         elif key == "taxes":
             taxes = v if isinstance(v, list) else []
-            v = [{"label": str(t.get("label") or "Tax"), **{k: to_number(t.get(k)) for k in _TAX_NUMBERS}}
+            v = [{"label": clean_text(t.get("label")) or "Tax", "rate": to_rate(t.get("rate")),
+                  "base": to_number(t.get("base")), "amount": to_number(t.get("amount"))}
                  for t in taxes if isinstance(t, dict) and any(not _empty(x) for x in t.values())]
-        elif key in _NUMBER_FIELDS:
+        elif key in MONEY_FIELDS:
             v = to_number(v)
         elif key == "currency":
-            v = _currency(v)
+            v = currency_code(v) or clean_text(v)
         elif key == "document_type":
-            v = v if v in INVOICE_SCHEMA["properties"]["document_type"]["enum"] else (None if v is None else "other")
-        elif key == "confidence":
-            v = v if v in ("high", "medium", "low") else None
+            v = v if v in DOC_TYPES else ("other" if v else "invoice")
         else:
-            v = None if _empty(v) else v
+            v = clean_text(v)
         out[key] = v
     return out
 
 
-# Totals and the tax summary usually sit on the last page; header fields on the first.
-_LAST_WINS = {"subtotal", "taxes", "discount", "shipping", "total", "amount_paid", "amount_due"}
+# ---------------------------------------------------------------- flatten / paths (review + corrections)
 
-
-def merge_pages(results: list[dict]) -> dict:
-    """Combine per-page extractions of one multi-page invoice."""
-    results = [normalize(r) for r in results]
-    if len(results) == 1:
-        return results[0]
+def flatten(data: dict, prefix: str = "") -> dict:
+    """{'vendor': {'name': 'X'}, 'line_items': [{'amount': 1}]} -> {'vendor.name': 'X', 'line_items[0].amount': 1}"""
     out = {}
-    for key in INVOICE_SCHEMA["properties"]:
-        vals = [r[key] for r in results]
-        if key == "line_items":
-            out[key] = [it for v in vals for it in v]
-        elif key in ("vendor", "customer"):
-            out[key] = {k: next((v[k] for v in vals if not _empty(v[k])), None) for k in _PARTY_KEYS}
-        elif key == "currency":
-            # Trust the page that carries the total ("TOTAL (MAD)"); other pages may only guess.
-            with_total = [r["currency"] for r in results if r["total"] is not None and r["currency"]]
-            out[key] = with_total[-1] if with_total else next((v for v in vals if not _empty(v)), None)
-        elif key in _LAST_WINS:
-            out[key] = next((v for v in reversed(vals) if not _empty(v)), [] if key == "taxes" else None)
-        else:
-            out[key] = next((v for v in vals if not _empty(v)), None)
+    if isinstance(data, dict):
+        for k, v in data.items():
+            out.update(flatten(v, f"{prefix}.{k}" if prefix else k))
+    elif isinstance(data, list):
+        if not data:
+            out[prefix] = []
+        for i, v in enumerate(data):
+            out.update(flatten(v, f"{prefix}[{i}]"))
+    else:
+        out[prefix] = data
     return out
+
+
+def diff(before: dict, after: dict) -> list[dict]:
+    a, b = flatten(before or {}), flatten(after or {})
+    rows = []
+    for path in sorted(set(a) | set(b)):
+        if a.get(path) != b.get(path):
+            rows.append({"field": path, "model_value": a.get(path), "corrected_value": b.get(path)})
+    return rows

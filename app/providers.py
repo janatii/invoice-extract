@@ -1,4 +1,5 @@
-"""Model providers. Each takes content parts for one request and returns a Result.
+"""Model providers (stage 4). Each sends one request (content parts + system prompt + JSON schema)
+and returns a Result. llama.cpp/vLLM/Ollama enforce the schema with constrained decoding.
 
 A part is {"type": "image", "data": <b64>, "media": "image/png"} or {"type": "text", "text": "..."}.
 """
@@ -12,7 +13,6 @@ import anthropic
 import httpx
 from PIL import Image, ImageOps
 
-from .schema import INVOICE_SCHEMA, NUEXTRACT_TEMPLATE, SYSTEM_PROMPT
 
 # Models that accept server-side refusal fallbacks.
 _FALLBACK_MODELS = {"claude-fable-5-2", "claude-fable-5-1", "claude-opus-5-5", "claude-opus-5", "claude-sonnet-5-5"}
@@ -78,18 +78,10 @@ def parse_json(text: str) -> dict:
     return obj
 
 
-def _instruction(parts: list[dict]) -> str:
-    has_img = any(p["type"] == "image" for p in parts)
-    has_txt = any(p["type"] == "text" for p in parts)
-    if has_img and has_txt:
-        return ("Extract the invoice data. Where both are given for a page, the text layer has the exact "
-                "characters and the image shows the layout.")
-    return "Extract the invoice data from this image." if has_img else "Extract the invoice data from this text."
-
-
 # ---------------------------------------------------------------- Anthropic (Claude)
 
-def extract_anthropic(parts: list[dict], cfg: dict) -> Result:
+def call_anthropic(parts: list[dict], cfg: dict, *, system: str, schema: dict, name: str,
+                   instruction: str, max_tokens: int) -> Result:
     if not cfg.get("anthropic_api_key"):
         raise ExtractionError("Anthropic API key is not set (Settings or ANTHROPIC_API_KEY).")
     client = anthropic.Anthropic(
@@ -102,14 +94,14 @@ def extract_anthropic(parts: list[dict], cfg: dict) -> Result:
         {"type": "image", "source": {"type": "base64", "media_type": p["media"], "data": p["data"]}}
         if p["type"] == "image" else {"type": "text", "text": p["text"]}
         for p in parts
-    ] + [{"type": "text", "text": _instruction(parts)}]
+    ] + [{"type": "text", "text": instruction}]
     params = dict(
         model=model,
-        max_tokens=16000,
-        system=SYSTEM_PROMPT,
+        max_tokens=max(max_tokens, 16000),
+        system=system,
         output_config={
             "effort": cfg.get("anthropic_effort") or "medium",
-            "format": {"type": "json_schema", "schema": INVOICE_SCHEMA},
+            "format": {"type": "json_schema", "schema": schema},
         },
         messages=[{"role": "user", "content": content}],
     )
@@ -151,35 +143,23 @@ def _oai_content(parts: list[dict]) -> list[dict]:
     ]
 
 
-def _body_generic(parts: list[dict], cfg: dict) -> dict:
+def _body(parts: list[dict], cfg: dict, system: str, schema: dict, name: str, instruction: str) -> dict:
     fmt = cfg.get("openai_response_format") or "json_schema"
-    system = SYSTEM_PROMPT
     if fmt != "json_schema":  # schema not enforced: put it in the prompt
-        system += "\n\nJSON schema:\n" + json.dumps(INVOICE_SCHEMA)
+        system += "\n\nReturn JSON matching this schema:\n" + json.dumps(schema)
     body = {"messages": [
         {"role": "system", "content": system},
-        {"role": "user", "content": _oai_content(parts) + [{"type": "text", "text": _instruction(parts)}]},
+        {"role": "user", "content": _oai_content(parts) + [{"type": "text", "text": instruction}]},
     ]}
     if fmt == "json_schema":
-        body["response_format"] = {"type": "json_schema",
-                                   "json_schema": {"name": "invoice", "strict": True, "schema": INVOICE_SCHEMA}}
+        body["response_format"] = {"type": "json_schema", "json_schema": {"name": name, "strict": True, "schema": schema}}
     elif fmt == "json_object":
         body["response_format"] = {"type": "json_object"}
     return body
 
 
-def _body_nuextract(parts: list[dict], cfg: dict) -> dict:
-    """NuExtract 2.0: no system prompt or instructions. The chat template builds
-    '# Template: ... # Context: <document>' from the `template` kwarg (llama-server needs --jinja).
-    Image first, then text: llama.cpp joins them into one context."""
-    parts = sorted(parts, key=lambda p: p["type"] != "image")
-    return {
-        "messages": [{"role": "user", "content": _oai_content(parts)}],
-        "chat_template_kwargs": {"template": json.dumps(NUEXTRACT_TEMPLATE, indent=4)},
-    }
-
-
-def extract_openai_compatible(parts: list[dict], cfg: dict) -> Result:
+def call_openai_compatible(parts: list[dict], cfg: dict, *, system: str, schema: dict, name: str,
+                           instruction: str, max_tokens: int) -> Result:
     base = (cfg.get("openai_base_url") or "").rstrip("/")
     if not base:
         raise ExtractionError("OpenAI-compatible base URL is not set.")
@@ -188,9 +168,8 @@ def extract_openai_compatible(parts: list[dict], cfg: dict) -> Result:
     if cfg.get("openai_api_key"):
         headers["Authorization"] = f"Bearer {cfg['openai_api_key']}"
 
-    style = cfg.get("openai_prompt_style") or "nuextract"
-    body = _body_nuextract(parts, cfg) if style == "nuextract" else _body_generic(parts, cfg)
-    body.update(model=model, temperature=0, max_tokens=int(cfg.get("openai_max_tokens") or 8192))
+    body = _body(parts, cfg, system, schema, name, instruction)
+    body.update(model=model, temperature=0, max_tokens=max_tokens)
 
     try:
         r = httpx.post(f"{base}/chat/completions", json=body, headers=headers,
@@ -216,6 +195,6 @@ def extract_openai_compatible(parts: list[dict], cfg: dict) -> Result:
 
 
 PROVIDERS = {
-    "anthropic": extract_anthropic,
-    "openai_compatible": extract_openai_compatible,
+    "anthropic": call_anthropic,
+    "openai_compatible": call_openai_compatible,
 }

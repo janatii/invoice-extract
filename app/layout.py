@@ -1,0 +1,280 @@
+"""Stage 3, document understanding: one layout-aware representation for every page.
+
+    {"pages": [{"page": 1, "kind": "digital", "source": "native" | "paddleocr" | "vl" | "image" | "ocr_failed",
+                "width": 595.0, "height": 842.0, "orientation": 0,
+                "blocks": [{"id": "p1-b3", "type": "text", "order": 3, "bbox": [x0, y0, x1, y1], "text": "..."},
+                           {"id": "p1-t1", "type": "table", "order": 5, "bbox": [...],
+                            "rows": [["Désignation", "Qté", ...], ...], "row_bboxes": [[...], ...]}],
+                "words": [[x0, y0, x1, y1, "word", "p1-b3"], ...]}]}
+
+Coordinates are fractions of the page (0..1, origin top-left), so the review UI can draw them on
+any render size. Digital pages are read natively with PyMuPDF (exact text, no OCR). Scanned pages
+and photos go to the OCR backend:
+    service  ocr_service/ (PaddleOCR-VL pipeline: layout detection, reading order, tables, boxes)
+    vl       PaddleOCR-VL on a llama-server directly ("OCR:" prompt): text only, no boxes
+    none     no OCR; the extraction model reads the page image alone
+OCR failures don't fail the job: the page falls back to image-only and a warning is recorded.
+"""
+import base64
+import logging
+import re
+
+import httpx
+import pymupdf
+
+log = logging.getLogger("invoice.layout")
+
+
+def _norm_box(rect, w: float, h: float) -> list[float]:
+    x0, y0, x1, y1 = rect
+    return [round(max(0.0, min(1.0, v)), 4) for v in (x0 / w, y0 / h, x1 / w, y1 / h)]
+
+
+def _inside(box: list[float], area: list[float]) -> bool:
+    cx, cy = (box[0] + box[2]) / 2, (box[1] + box[3]) / 2
+    return area[0] <= cx <= area[2] and area[1] <= cy <= area[3]
+
+
+def _clean(s) -> str:
+    return re.sub(r"[ \t]+", " ", str(s or "")).strip()
+
+
+# ---------------------------------------------------------------- native (digital PDF pages)
+
+def native_layout(page: pymupdf.Page, number: int) -> dict:
+    w, h = page.rect.width, page.rect.height
+    rot = page.rotation_matrix  # text coordinates are unrotated; bring them into the displayed page
+
+    def box(r) -> list[float]:
+        return _norm_box(tuple(pymupdf.Rect(r) * rot), w, h)
+
+    tables = []
+    try:
+        found = page.find_tables().tables
+    except Exception as e:  # table detection is best effort
+        log.warning("page %d: table detection failed: %s", number, e)
+        found = []
+    for i, t in enumerate(found, 1):
+        raw = t.extract()
+        rbs = [r.bbox for r in t.rows] if len(t.rows) == len(raw) else [None] * len(raw)
+        pairs = [([_clean(c) for c in row], rb) for row, rb in zip(raw, rbs)]
+        pairs = [(r, rb) for r, rb in pairs if any(r)]  # drop empty rows, keeping boxes aligned
+        if len(pairs) < 2:
+            continue
+        tables.append({"id": f"p{number}-t{i}", "type": "table", "bbox": box(t.bbox),
+                       "rows": [r for r, _ in pairs],
+                       "row_bboxes": [box(rb) if rb else None for _, rb in pairs]})
+
+    blocks = []
+    for b in page.get_text("blocks"):
+        x0, y0, x1, y1, text, bno, btype = b[:7]
+        text = _clean(text.replace("\n", " ")) if btype == 0 else ""
+        if not text:
+            continue
+        bb = box((x0, y0, x1, y1))
+        if any(_inside(bb, t["bbox"]) for t in tables):
+            continue  # already represented as table cells
+        blocks.append({"bno": bno, "type": "text", "bbox": bb, "text": text})
+
+    ordered = sorted(blocks + tables, key=lambda b: (round(b["bbox"][1], 2), b["bbox"][0]))
+    bno_to_id, n = {}, 0
+    for order, b in enumerate(ordered, 1):
+        b["order"] = order
+        if b["type"] == "text":
+            n += 1
+            b["id"] = f"p{number}-b{n}"
+            bno_to_id[b.pop("bno")] = b["id"]
+
+    words = []
+    for x0, y0, x1, y1, word, bno, *_ in page.get_text("words"):
+        wb = box((x0, y0, x1, y1))
+        owner = bno_to_id.get(bno) or next((t["id"] for t in tables if _inside(wb, t["bbox"])), None)
+        words.append([*wb, word, owner])
+
+    return {"page": number, "source": "native", "width": round(w, 1), "height": round(h, 1),
+            "blocks": ordered, "words": words}
+
+
+# ---------------------------------------------------------------- OCR backends
+
+def _reading_order(blocks: list[dict]) -> list[dict]:
+    """PaddleOCR's reading order, with unnumbered blocks (tables) slotted in by vertical position."""
+    ordered = sorted((b for b in blocks if b.get("order") is not None), key=lambda b: b["order"])
+    out = list(ordered)
+    for b in (b for b in blocks if b.get("order") is None):
+        top = (b.get("bbox") or [0, 0])[1]
+        idx = next((i for i, o in enumerate(out) if (o.get("bbox") or [0, 0])[1] > top), len(out))
+        out.insert(idx, b)
+    return out
+
+
+def _ocr_service(image: bytes, number: int, cfg: dict) -> dict:
+    url = (cfg.get("ocr_service_url") or "").rstrip("/")
+    if not url:
+        raise RuntimeError("OCR service URL is not set")
+    r = httpx.post(f"{url}/parse", files={"file": ("page.png", image, "image/png")},
+                   timeout=float(cfg.get("request_timeout") or 300))
+    if r.status_code >= 400:
+        raise RuntimeError(f"OCR service returned {r.status_code}: {r.text[:300]}")
+    j = r.json()
+    w, h = float(j["width"]), float(j["height"])
+    blocks, nb, nt = [], 0, 0
+    for b in _reading_order(j.get("blocks", [])):
+        bb = _norm_box(b["bbox"], w, h) if b.get("bbox") else None
+        if b.get("rows"):
+            nt += 1
+            blocks.append({"id": f"p{number}-t{nt}", "type": "table", "bbox": bb, "rows": b["rows"],
+                           "row_bboxes": None, "label": b.get("label")})
+        elif _clean(b.get("text")):
+            nb += 1
+            blocks.append({"id": f"p{number}-b{nb}", "type": "text", "bbox": bb,
+                           "text": _clean(b["text"].replace("\n", " ")), "label": b.get("label")})
+    for i, b in enumerate(blocks, 1):
+        b["order"] = i
+    return {"source": "paddleocr", "blocks": blocks, "words": [], "orientation": int(j.get("angle") or 0),
+            "ocr_model": j.get("model")}
+
+
+def _ocr_vl(image: bytes, number: int, cfg: dict) -> dict:
+    base = (cfg.get("ocr_vl_base_url") or "").rstrip("/")
+    if not base:
+        raise RuntimeError("PaddleOCR-VL base URL is not set")
+    body = {"model": cfg.get("ocr_vl_model") or "PaddleOCR-VL", "temperature": 0, "max_tokens": 4096,
+            "messages": [{"role": "user", "content": [
+                {"type": "image_url", "image_url": {"url": "data:image/png;base64," + base64.b64encode(image).decode()}},
+                {"type": "text", "text": "OCR:"}]}]}
+    r = httpx.post(f"{base}/chat/completions", json=body, timeout=float(cfg.get("request_timeout") or 300))
+    if r.status_code >= 400:
+        raise RuntimeError(f"PaddleOCR-VL returned {r.status_code}: {r.text[:300]}")
+    text = r.json()["choices"][0]["message"].get("content") or ""
+    lines = [_clean(x) for x in text.splitlines() if _clean(x)]
+    blocks = [{"id": f"p{number}-l{i}", "type": "text", "order": i, "bbox": None, "text": t}
+              for i, t in enumerate(lines, 1)]
+    return {"source": "vl", "blocks": blocks, "words": []}
+
+
+_BACKENDS = {"service": _ocr_service, "vl": _ocr_vl}
+
+
+def build(pages: list, cfg: dict) -> tuple[dict, list[dict]]:
+    """Representation for all pages + warnings (OCR failures). `pages` are documents.Page objects."""
+    backend = cfg.get("ocr_backend") or "none"
+    out, warnings = [], []
+    for p in pages:
+        base = {"page": p.number, "kind": p.kind, "width": round(p.width, 1), "height": round(p.height, 1),
+                "orientation": p.orientation, "quality": p.quality or None}
+        if p.layout is not None:
+            out.append({**base, **p.layout, "kind": p.kind})
+            continue
+        fn = _BACKENDS.get(backend)
+        if fn is None or p.image is None:
+            out.append({**base, "source": "image", "blocks": [], "words": []})
+            continue
+        try:
+            res = fn(p.image, p.number, cfg)
+            out.append({**base, **res, "orientation": res.get("orientation", p.orientation)})
+        except Exception as e:
+            log.warning("page %d: OCR failed: %s", p.number, e)
+            warnings.append({"code": "ocr_failed", "severity": "warning", "page": p.number,
+                             "message": f"Page {p.number}: OCR failed ({e}); the model read the image only."})
+            out.append({**base, "source": "ocr_failed", "blocks": [], "words": []})
+    return {"pages": out, "ocr_backend": backend}, warnings
+
+
+# ---------------------------------------------------------------- helpers for stages 4 and 5
+
+def table_markdown(rows: list[list[str]], numbered: bool = True) -> str:
+    if not rows:
+        return ""
+    width = max(len(r) for r in rows)
+    rows = [r + [""] * (width - len(r)) for r in rows]
+    lines = []
+    for i, r in enumerate(rows):
+        prefix = f"r{i} " if numbered else ""
+        lines.append(prefix + "| " + " | ".join(c.replace("|", "/") for c in r) + " |")
+    return "\n".join(lines)
+
+
+def prompt_text(document: dict, page_numbers: list[int] | None = None) -> str:
+    """Compact, id-tagged text the extraction model cites as evidence. Table rows are r0 (header), r1..."""
+    out = []
+    for pg in document.get("pages", []):
+        if page_numbers and pg["page"] not in page_numbers:
+            continue
+        head = f"=== Page {pg['page']} ({pg.get('kind')}, {pg.get('source')}) ==="
+        if not pg.get("blocks"):
+            out.append(f"{head}\n(no text available: read the page image; cite it as \"p{pg['page']}-image\")")
+            continue
+        lines = [head]
+        for b in pg["blocks"]:
+            if b["type"] == "table":
+                lines.append(f"[{b['id']}] TABLE\n{table_markdown(b['rows'])}")
+            else:
+                lines.append(f"[{b['id']}] {b['text']}")
+        out.append("\n".join(lines))
+    return "\n\n".join(out)
+
+
+def blocks_by_id(document: dict) -> dict:
+    return {b["id"]: {**b, "page": pg["page"]} for pg in document.get("pages", []) for b in pg.get("blocks", [])}
+
+
+def resolve_source(document: dict, ref: str, index: dict | None = None) -> dict | None:
+    """'p1-b3' / 'p1-t1:r2' / 'p2-image' -> {"page", "block", "row", "bbox", "text"}."""
+    index = index if index is not None else blocks_by_id(document)
+    ref = (ref or "").strip().strip("[]")
+    m = re.fullmatch(r"(p(\d+)-[a-z]\d+)(?:[:\s]*r(\d+))?", ref)
+    if m and m.group(1) in index:
+        b = index[m.group(1)]
+        if b["type"] == "table":
+            if m.group(3) is not None:
+                row = int(m.group(3))
+                rows = b.get("rows") or []
+                if row < len(rows):
+                    rb = (b.get("row_bboxes") or [None] * len(rows))
+                    return {"page": b["page"], "block": b["id"], "row": row,
+                            "bbox": (rb[row] if row < len(rb) else None) or b.get("bbox"),
+                            "text": " | ".join(rows[row])}
+            return {"page": b["page"], "block": b["id"], "bbox": b.get("bbox"),
+                    "text": "\n".join(" | ".join(r) for r in b.get("rows") or [])}
+        return {"page": b["page"], "block": b["id"], "bbox": b.get("bbox"), "text": b.get("text", "")}
+    m = re.fullmatch(r"p(\d+)-image", ref)
+    if m:
+        return {"page": int(m.group(1)), "block": None, "bbox": None, "text": None}
+    return None
+
+
+def full_text(document: dict) -> str:
+    parts = []
+    for pg in document.get("pages", []):
+        for b in pg.get("blocks", []):
+            parts.append(b.get("text") or "\n".join(" | ".join(r) for r in b.get("rows") or []))
+    return "\n".join(parts)
+
+
+def has_full_text(document: dict) -> bool:
+    """True when every page has text (native or OCR), so "not found in the document" is meaningful."""
+    pages = document.get("pages", [])
+    return bool(pages) and all(pg.get("blocks") for pg in pages)
+
+
+def word_boxes(document: dict, page: int, needle: str) -> list[float] | None:
+    """Tight box around consecutive words matching `needle` on a page (digital pages only)."""
+    tokens = needle.split()
+    if not tokens:
+        return None
+    for pg in document.get("pages", []):
+        if pg["page"] != page:
+            continue
+        words = pg.get("words") or []
+        texts = [w[4] for w in words]
+        for i in range(len(texts) - len(tokens) + 1):
+            if all(_tok_eq(texts[i + k], tokens[k]) for k in range(len(tokens))):
+                ws = words[i:i + len(tokens)]
+                return [min(w[0] for w in ws), min(w[1] for w in ws), max(w[2] for w in ws), max(w[3] for w in ws)]
+    return None
+
+
+def _tok_eq(a: str, b: str) -> bool:
+    strip = lambda s: re.sub(r"[^\w]", "", s.lower())  # noqa: E731
+    return strip(a) == strip(b) and strip(a) != ""
