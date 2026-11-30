@@ -5,7 +5,8 @@
 In Docker on the rpi5 (after copying the old data/ folder next to compose.yaml):
     docker compose run --rm app python -m app.migrate_sqlite /data/invoices.db
 
-Ids are kept, so the uploaded files in data/uploads stay linked. Refuses to run on a non-empty
+Ids are kept, so the uploaded files in data/uploads stay linked. UI settings are not copied unless
+--with-settings (they would override .env). Refuses to run on a non-empty
 target unless --force (rows with the same id are then overwritten).
 """
 import argparse
@@ -20,6 +21,9 @@ def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("sqlite_path")
     ap.add_argument("--force", action="store_true", help="overwrite rows with the same id in a non-empty target")
+    ap.add_argument("--with-settings", action="store_true",
+                    help="also copy the UI settings (off by default: they override .env, and the old "
+                         "machine's model/OCR addresses are usually wrong for the new one)")
     args = ap.parse_args()
     if not db.PG:
         print("DATABASE_URL must point at PostgreSQL", file=sys.stderr)
@@ -57,7 +61,8 @@ def main() -> int:
             c.execute(f"SELECT setval(pg_get_serial_sequence('{table}', 'id'), "
                       f"GREATEST((SELECT COALESCE(MAX(id), 0) FROM {table}), 1))")
             counts[table] = len(rows)
-        settings = {r["key"]: r["value"] for r in src.execute("SELECT key, value FROM settings")}
+        settings = ({r["key"]: r["value"] for r in src.execute("SELECT key, value FROM settings")}
+                    if args.with_settings else {})
     if settings:
         db.put_settings(settings)
     print(f"Copied {counts['invoices']} invoices, {counts['corrections']} corrections, {len(settings)} settings.")
