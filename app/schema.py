@@ -13,7 +13,9 @@ from datetime import date
 
 # ---------------------------------------------------------------- output (normalized) data
 
-PARTY_KEYS = ["name", "address", "tax_id", "vat_number", "email", "phone", "iban"]
+# Moroccan identifiers (ICE, IF, RC, Patente, CNSS) and French ones (tax_id = SIREN/SIRET, vat_number = TVA intracom.).
+PARTY_KEYS = ["name", "address", "ice", "if_number", "rc", "patente", "cnss", "tax_id", "vat_number",
+              "email", "phone", "iban"]
 ITEM_KEYS = ["reference", "description", "quantity", "unit", "unit_price", "discount", "tax_rate", "amount"]
 ITEM_NUMBERS = {"quantity", "unit_price", "discount", "tax_rate", "amount"}
 TAX_KEYS = ["label", "rate", "base", "amount"]
@@ -72,33 +74,63 @@ ITEMS_SCHEMA = _obj({"line_items": {"type": "array", "items": _obj({
     **{k: _n("string") for k in ITEM_KEYS}, "source": _SRC})}})
 
 _COMMON_RULES = """The document is given as text blocks tagged with ids like [p1-b3], tables like [p1-t1] whose rows are
-numbered r0 (header row), r1, r2..., and page images. Invoices may be in French or English.
+numbered r0 (header row), r1, r2..., and page images. A table marked "(continues ...)" has no header of its
+own: its r0 is a data row and its cells follow the columns listed.
+Most invoices are Moroccan, from Moroccan or French suppliers, written in French (sometimes with Arabic or
+English labels); amounts in dirhams (DH, DHS, MAD) or euros, printed like "1 250,00", "1.250,00" or "1,250.00".
+Scans and photos may be tilted, creased, stained or low contrast: read digits carefully (450 is not 4500)
+and check the rightmost columns (amount, tax) are not cut off.
 
 Rules:
 - Copy every value exactly as printed (keep currency symbols, spaces, commas and units, e.g. "1 250,50 €",
   "20 %", "15/03/2024"). Do not convert, compute or translate values.
-- Use null for anything that is not printed or not readable. Never guess or invent values.
+- Use null for anything that is not printed or not readable. Never guess or invent values; never compute a
+  value that is not printed (e.g. a due date from "Net 30").
+- Ignore stamps, watermarks and handwritten notes ("PAID", "RECEIVED", "COPY", "PAYÉ", "REÇU", signatures)
+  that overlap printed fields: they are never part of an invoice number, date or amount. A "PAID" stamp does
+  not give amount_paid, and a "RECEIVED" date is not a due date.
 - source: the ids where you read the value, e.g. ["p1-b3"], or a table row like ["p1-t1:r2"].
   For a value read only from a page image with no text block, use ["p2-image"]. Use [] when value is null."""
 
 HEADER_PROMPT = f"""You extract invoice header and totals data.
 
 {_COMMON_RULES}
-- vendor is the party issuing the invoice (supplier, "émetteur", "fournisseur"); customer is the party billed
-  ("client", "facturé à", "bill to").
-- tax_id: company registration id (SIREN, SIRET, ICE, company number...). vat_number: VAT id
-  ("TVA intracommunautaire", "N° TVA", "VAT No"), e.g. FR12345678901.
-- taxes: one entry per VAT/tax line of the tax summary: label, rate, base (taxable amount, "base HT"), amount.
-- subtotal: total before tax ("Total HT", "Subtotal", "Net"); total: amount including tax ("Total TTC", "Total");
-  amount_due: what remains to pay ("Net à payer", "Amount due", "Balance due").
-- document_type: invoice, receipt, credit_note ("avoir"), quote ("devis") or other."""
+- vendor is the party issuing the invoice ("fournisseur", "émetteur", "prestataire", usually the letterhead or
+  the footer with the legal mentions); customer is the party billed ("client", "facturé à", "doit", "bill to").
+- Moroccan identifiers, each in its own field, copied as printed:
+  ice: "ICE" (Identifiant Commun de l'Entreprise, 15 digits); if_number: "IF" / "Identifiant fiscal";
+  rc: "RC" / "Registre de commerce" (number and city, e.g. "123456 Casablanca"); patente: "Patente" /
+  "Taxe professionnelle"; cnss: "CNSS" / "N° d'affiliation CNSS".
+- French identifiers: tax_id: "SIRET" (14 digits) or "SIREN" (9 digits) / "RCS"; vat_number: "TVA
+  intracommunautaire" / "N° TVA", e.g. FR12345678901. Other countries: company id in tax_id, VAT id in vat_number.
+- These ids usually sit in the footer; the customer's ICE is often printed next to the client name.
+- taxes: one entry per statutory tax line of the tax summary: TVA per rate (Morocco 20/14/10/7 %, France
+  20/10/5,5/2,1 %), "Droit de timbre" (0,25 % on cash payments), or VAT/sales tax on foreign invoices: label,
+  rate, base (taxable amount, "base HT"), amount. Never put discounts ("remise"), shipping ("frais de port",
+  "transport"), withholding ("retenue à la source", "RAS"), deposits ("acompte"), subtotals or totals in taxes.
+- shipping: shipping/freight/delivery charge ("Frais de port", "Livraison"). Copy it even when printed as
+  0.00 / 0,00 € / FREE; null only when no shipping line is printed. discount: invoice-level discount
+  ("Remise", "Discount").
+- subtotal: total before tax ("Total HT", "Montant HT", "Net HT", "Subtotal"); total: amount including tax
+  ("Total TTC", "Montant TTC", "Total"); amount_due: what remains to pay ("Net à payer", "Reste à payer",
+  "Amount due"); amount_paid: "Acompte", "Déjà réglé", "Avance".
+- invoice_number: "Facture N°", "N° de facture"; purchase_order: "Bon de commande", "BC N°", "Commande N°",
+  "Marché N°"; due_date: "Échéance", "Date d'échéance", "Date limite de paiement"; payment_terms: "Mode de
+  règlement", "Conditions de paiement" (e.g. "Chèque", "Virement", "Espèces", "60 jours fin de mois").
+- notes: include the amount in words if printed ("Arrêtée la présente facture à la somme de ...").
+- document_type: invoice ("facture"), receipt ("ticket", "reçu"), credit_note ("avoir"), quote ("devis",
+  "facture proforma") or other ("bon de livraison", "bon de commande")."""
 
 ITEMS_PROMPT = f"""You extract the line items (products/services billed) of an invoice.
 
 {_COMMON_RULES}
 - One entry per billed line, in document order. A description continuing on the next row belongs to the same item.
 - Do not include subtotal, total, tax, discount-summary, shipping-summary or carried-forward rows.
-- reference: product code/SKU ("Réf.", "Code"); unit_price: price per unit ("PU HT", "Unit price");
+- quantity: the quantity cell ("Qté", "Qty", "Hours"), e.g. "2" or "8 hrs"; unit: only a unit word
+  ("hrs", "pcs", "jours") if printed. A number always goes in quantity, never in unit.
+- reference: product code ("Réf.", "Code", "Article"); description: "Désignation", "Libellé";
+  unit_price: price per unit ("PU HT", "Prix unitaire", "P.U"); unit: "U", "Unité", "Forfait", "Ens.", "H",
+  "J", "m²", "ml", "Kg"...;
   discount: line discount as printed ("Remise", e.g. "10 %"); tax_rate: VAT rate of the line;
   amount: line total ("Montant HT", "Total", "Amount").
 - If the document has no line items, return an empty list."""
@@ -108,7 +140,7 @@ ITEMS_PROMPT = f"""You extract the line items (products/services billed) of an i
 
 _CURRENCY_SYMBOLS = {"€": "EUR", "EUR": "EUR", "EURO": "EUR", "EUROS": "EUR", "£": "GBP", "GBP": "GBP",
                      "$": "USD", "US$": "USD", "USD": "USD", "¥": "JPY", "₹": "INR", "CHF": "CHF",
-                     "DH": "MAD", "DHS": "MAD", "MAD": "MAD", "DIRHAM": "MAD", "DIRHAMS": "MAD",
+                     "DH": "MAD", "DHS": "MAD", "MAD": "MAD", "د.م": "MAD", "DIRHAM": "MAD", "DIRHAMS": "MAD",
                      "FCFA": "XOF", "CFA": "XOF", "R$": "BRL", "C$": "CAD", "CA$": "CAD", "A$": "AUD"}
 
 
@@ -147,10 +179,11 @@ def to_number(v, lang: str | None = None):
 def currency_code(v) -> str | None:
     if v is None:
         return None
-    s = str(v).strip().upper()
-    if re.fullmatch(r"[A-Z]{3}", s):
-        return s
-    return _CURRENCY_SYMBOLS.get(s) or _CURRENCY_SYMBOLS.get(str(v).strip()) or None
+    s = re.sub(r"[\s.]", "", str(v).strip().upper())   # "DHS", "Dhs.", "D.H" -> MAD
+    known = _CURRENCY_SYMBOLS.get(s) or _CURRENCY_SYMBOLS.get(str(v).strip())
+    if known:
+        return known
+    return s if re.fullmatch(r"[A-Z]{3}", s) else None
 
 
 def currency_in_text(text: str | None) -> str | None:
@@ -242,6 +275,8 @@ def normalize(data: dict) -> dict:
         if key in ("vendor", "customer"):
             v = v if isinstance(v, dict) else {}
             v = {k: clean_text(v.get(k)) for k in PARTY_KEYS}
+            if not v["ice"] and re.fullmatch(r"\d{15}", re.sub(r"\D", "", v["tax_id"] or "x")):
+                v["ice"], v["tax_id"] = v["tax_id"], None   # legacy: ICE was stored in tax_id
         elif key == "line_items":
             items = v if isinstance(v, list) else []
             v = []

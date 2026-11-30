@@ -1,8 +1,13 @@
 # Invoice Extract
 
-French and English invoices (PDF or photo) → validated, evidence-backed JSON. Five stages, no
-supplier templates: OCR reads the document, the LLM interprets it, Python checks it, and anything
-uncertain goes to a human review queue.
+Invoices (PDF or photo) → validated, evidence-backed JSON. Built for **Moroccan invoices from Moroccan
+and French suppliers** (French, sometimes Arabic/English labels, DH/MAD or EUR); other countries work
+with generic checks. Five stages, no supplier templates: OCR reads the document, the LLM interprets it,
+Python checks it, and anything uncertain goes to a human review queue.
+
+Parties carry Moroccan identifiers (`ice`, `if_number`, `rc`, `patente`, `cnss`) and French ones
+(`tax_id` = SIREN/SIRET, `vat_number` = TVA intracom.). Older results with an ICE in `tax_id` are moved
+to `ice` when loaded. The review UI uses the French labels (Raison sociale, Total HT, Net à payer...).
 
 ```
  1 INGESTION        FastAPI upload · type from bytes · integrity · SHA-256 duplicates · metadata
@@ -73,14 +78,19 @@ new one and workers skip stale messages. `attempts` counts runs.
 **2 Preprocessing** (`app/documents.py`): each page is `digital` (native text, word boxes, tables
 via `find_tables`), `scanned`, or `scanned_ocr` (scan with an invisible OCR layer, re-read by our OCR).
 Scans are rendered at the embedded image's resolution clamped to 150-300 dpi. Rendered pages and
-photos get blur (Laplacian variance), contrast (1st-99th percentile) and resolution flags; text
-direction is recorded.
+photos are deskewed (tilts up to 10°, projection profile; `DESKEW=false` turns it off) so table rows
+stay aligned and the rightmost columns aren't lost, then get blur (Laplacian variance), contrast
+(1st-99th percentile) and resolution flags; text direction is recorded. OCR boxes from a deskewed
+page are mapped back onto the original page for the review UI.
 
 **3 Understanding** (`app/layout.py`, `ocr_service/`): every page becomes blocks with ids, type,
 reading order and boxes (fractions of the page), tables keep rows/cells. `OCR_BACKEND=service` uses
 the PaddleOCR-VL pipeline (PP-DocLayout + PaddleOCR-VL via llama-server); `vl` calls PaddleOCR-VL
 directly (text only, no boxes); `none` sends page images only. OCR failures fall back to image-only
-with a warning instead of failing the job.
+with a warning instead of failing the job. `PADDLEOCR_UNWARP=true` on the OCR service turns on UVDoc
+unwarping for curved/perspective photos (slower; its boxes no longer match the original page exactly).
+A table that continues on the next page without its header row is shown to the model with the
+columns of the last header (`(continues p1-t1 ...; columns: | ... |)`), so cells don't shift columns.
 The representation is saved as soon as OCR finishes. Re-extracting the same file (same SHA-256)
 reuses every page that was OCR'd successfully and only re-OCRs pages that failed; both model passes
 always run again together (a failed run keeps no half-finished extraction).
@@ -92,18 +102,34 @@ via `response_format: json_schema`. Python resolves ids to page + box (word-leve
 and normalizes numbers/dates/currencies. `sources[path] = {original_value, normalized_value,
 evidence}`; `data` has the normalized values.
 
+**4b Repairs** (`app/repair.py`), deterministic, only from printed text; each repair keeps the printed
+original in `sources` and adds an issue for the reviewer:
+
+| Repair | Example |
+|---|---|
+| quantity/unit column shift | quantity null, unit `"8 hrs"` → quantity 8, unit `hr` (`hrs→hr`, `pcs→pc`, `jours→day`...) |
+| quantity from the cited row | quantity missing, row prints n with n × unit price = amount |
+| taxes[] keeps statutory taxes only | `Shipping`/`Freight` → `shipping`, `Discount`/`Remise` → `discount`, subtotal/total/fees dropped |
+| explicit zero shipping | `Shipping: $0.00` / `FREE` / `Livraison offerte` printed → 0; not printed → null |
+| stamps | `INV-883459 PAID` → `INV-883459`; a due date read from a RECEIVED stamp is cleared |
+| unsupported optional values | due date, PO, tax ids found nowhere in the text are cleared (only when every page has text) |
+
 **5 Verification** (`app/verification.py`), deterministic:
 
 | Check | Severity on failure |
 |---|---|
-| line: qty × unit price (− discount %/amount) = amount | error |
+| line: qty × unit price (− discount %/amount) = amount, with page; hints a dropped/extra digit (450 vs 4500) | error |
+| quantity missing on a priced line · line amounts missing on most lines (cut-off column) | warning |
 | sum of lines = subtotal (or subtotal + discount, or total for TTC lines) | error |
 | VAT per rate: base × rate = amount (base from the invoice, the subtotal, or lines at that rate) | error |
 | VAT bases add up to the subtotal | warning |
 | total = subtotal (− discount) (+ shipping) + VAT; exemptions (293 B, autoliquidation, reverse charge) | error |
 | amount due = total − paid | warning |
 | VAT rate is valid for the supplier's country (FR, MA, GB, BE, DE, ES, IT, ...) | warning |
-| supplier SIREN/SIRET (Luhn), FR VAT key, EU/UK VAT formats, ICE | error (customer: warning) |
+| supplier ICE (15 digits) · IF, RC, Patente, CNSS formats | error · warning |
+| supplier SIREN/SIRET (Luhn) and FR VAT key when the party is French; EU/UK VAT formats | error (customer: warning; non-French 9/14-digit ids: info) |
+| vendor ICE missing on a Moroccan invoice (MAD, or vendor with ICE/IF) | warning |
+| droit de timbre = 0,25 % of the TTC amount; Moroccan VAT rates 20/14/10/7 %; exemptions (art. 91/92, suspension) | warning / — |
 | same invoice number from the same supplier already stored | error |
 | amounts printed in another currency than the invoice currency | error |
 | mandatory fields (number, date, supplier, total) · unreadable/future/inverted dates | error / warning |
@@ -147,6 +173,9 @@ $env:TEST_PG=1; .venv\Scripts\python -m pytest    # throwaway PostgreSQL
 $env:OCR_SERVICE_URL="http://127.0.0.1:8091"; .venv\Scripts\python -m pytest tests\test_ocr_live.py
 ```
 Synthetic French invoices (digital, scanned, blurry photo) and a fake model that cites real block ids.
+`tests/test_morocco.py` covers Moroccan ids, dirham spellings, MA VAT rates, droit de timbre and exemptions.
+`tests/test_noisy.py` covers the INV-883459 review remarks: multi-page quantity/unit shift, taxes[] and
+shipping mapping, skew, misread digits, stamps, and absent fields staying null.
 
 ## Files
 
@@ -156,8 +185,9 @@ Synthetic French invoices (digital, scanned, blurry photo) and a fake model that
 | `app/documents.py` | Stage 2: page kinds, adaptive render DPI, quality, orientation |
 | `app/layout.py` | Stage 3: native/OCR layout representation, prompt text, evidence lookup |
 | `app/extraction.py` | Stage 4 orchestration: two passes, chunking, evidence + normalization, job runner |
-| `app/schema.py` | Data model, extraction schemas and prompts, FR/EN normalization |
+| `app/schema.py` | Data model, extraction schemas and prompts (Moroccan/French terms), FR/EN normalization |
 | `app/providers.py` | OpenAI-compatible (llama.cpp/vLLM/...) and Anthropic calls |
+| `app/repair.py` | Stage 4b: deterministic repairs (qty/unit, taxes/shipping, stamps, unsupported values) |
 | `app/verification.py` | Stage 5: checks, tax ids, confidence, review decision |
 | `app/db.py` | PostgreSQL (DATABASE_URL) or SQLite: invoices, corrections, settings |
 | `app/storage.py` | Original-file storage (local folder; MinIO/S3 would implement the same interface) |

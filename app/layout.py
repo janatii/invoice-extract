@@ -156,6 +156,35 @@ def _ocr_vl(image: bytes, number: int, cfg: dict) -> dict:
 _BACKENDS = {"service": _ocr_service, "vl": _ocr_vl}
 
 
+def unskew_box(box: list[float] | None, angle: float, orig: list, rotated: list) -> list[float] | None:
+    """Box (fractions) on a page deskewed by `angle` (PIL rotate, expand=True) -> box on the original page."""
+    if not box:
+        return box
+    import math
+    (w0, h0), (w1, h1) = orig, rotated
+    t = math.radians(angle)
+    c, s = math.cos(t), math.sin(t)
+    pts = []
+    for fx, fy in ((box[0], box[1]), (box[2], box[1]), (box[0], box[3]), (box[2], box[3])):
+        x, y = fx * w1 - w1 / 2, fy * h1 - h1 / 2
+        pts.append((x * c - y * s + w0 / 2, x * s + y * c + h0 / 2))
+    return _norm_box((min(p[0] for p in pts), min(p[1] for p in pts),
+                      max(p[0] for p in pts), max(p[1] for p in pts)), w0, h0)
+
+
+def _unskew(res: dict, info: dict) -> dict:
+    angle, sizes = info.get("deskew"), info.get("deskew_sizes")
+    if not angle or not sizes:
+        return res
+    for b in res.get("blocks", []):
+        b["bbox"] = unskew_box(b.get("bbox"), angle, *sizes)
+        if b.get("row_bboxes"):
+            b["row_bboxes"] = [unskew_box(rb, angle, *sizes) for rb in b["row_bboxes"]]
+    res["words"] = [[*unskew_box(w[:4], angle, *sizes), *w[4:]] for w in res.get("words", [])]
+    res["deskew"] = angle
+    return res
+
+
 _OCR_SOURCE = {"service": "paddleocr", "vl": "vl"}
 
 
@@ -187,7 +216,7 @@ def build(pages: list, cfg: dict, previous: dict | None = None) -> tuple[dict, l
                         "reused": True})
             continue
         try:
-            res = fn(p.image, p.number, cfg)
+            res = _unskew(fn(p.image, p.number, cfg), p.info)
             out.append({**base, **res, "orientation": res.get("orientation", p.orientation)})
         except Exception as e:
             log.warning("page %d: OCR failed: %s", p.number, e)
@@ -212,10 +241,16 @@ def table_markdown(rows: list[list[str]], numbered: bool = True) -> str:
 
 
 def prompt_text(document: dict, page_numbers: list[int] | None = None) -> str:
-    """Compact, id-tagged text the extraction model cites as evidence. Table rows are r0 (header), r1..."""
+    """Compact, id-tagged text the extraction model cites as evidence. Table rows are r0 (header), r1...
+    A table that continues on a later page without its header row is annotated with the columns of the
+    last header seen (also on pages outside `page_numbers`), so its cells don't shift columns."""
     out = []
+    header = None   # (table id, header row) of the last table that had one
     for pg in document.get("pages", []):
         if page_numbers and pg["page"] not in page_numbers:
+            for b in pg.get("blocks", []):
+                if b["type"] == "table" and b.get("rows") and is_header_row(b["rows"][0]):
+                    header = (b["id"], b["rows"][0])
             continue
         head = f"=== Page {pg['page']} ({pg.get('kind')}, {pg.get('source')}) ==="
         if not pg.get("blocks"):
@@ -224,11 +259,26 @@ def prompt_text(document: dict, page_numbers: list[int] | None = None) -> str:
         lines = [head]
         for b in pg["blocks"]:
             if b["type"] == "table":
-                lines.append(f"[{b['id']}] TABLE\n{table_markdown(b['rows'])}")
+                rows, note = b.get("rows") or [], ""
+                if rows and is_header_row(rows[0]):
+                    header = (b["id"], rows[0])
+                elif rows and header and len(rows[0]) <= len(header[1]):
+                    note = (f" (continues {header[0]} without a header: r0 is a data row; "
+                            f"columns: | {' | '.join(header[1])} |)")
+                lines.append(f"[{b['id']}] TABLE{note}\n{table_markdown(rows)}")
             else:
                 lines.append(f"[{b['id']}] {b['text']}")
         out.append("\n".join(lines))
     return "\n\n".join(out)
+
+
+def is_header_row(row: list[str]) -> bool:
+    """Column titles ("Désignation | Qté | PU HT") rather than a data row: mostly cells without digits."""
+    cells = [c for c in row if (c or "").strip()]
+    if len(cells) < 2:
+        return False
+    digits = sum(bool(re.search(r"\d", c)) for c in cells)
+    return digits <= len(cells) // 4 and any(re.search(r"[^\W\d_]", c) for c in cells)
 
 
 def blocks_by_id(document: dict) -> dict:

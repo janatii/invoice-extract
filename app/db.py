@@ -193,7 +193,7 @@ def _summary_fields(data: dict | None) -> dict:
     total = data.get("total")
     return {
         "vendor_name": vendor.get("name"),
-        "vendor_tax_id": vendor.get("vat_number") or vendor.get("tax_id"),
+        "vendor_tax_id": vendor.get("ice") or vendor.get("vat_number") or vendor.get("tax_id"),
         "invoice_number": data.get("invoice_number"),
         "invoice_date": data.get("invoice_date"),
         "total": total if isinstance(total, (int, float)) and not isinstance(total, bool) else None,

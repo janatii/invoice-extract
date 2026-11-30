@@ -262,18 +262,20 @@ function renderIssues(issues) {
 }
 
 // ---- form
-const DOC_FIELDS = [["document_type", "Type"], ["invoice_number", "Invoice number"], ["invoice_date", "Invoice date"],
-  ["due_date", "Due date"], ["purchase_order", "PO number"], ["currency", "Currency"], ["language", "Language"]];
-const PARTY_FIELDS = [["name", "Name"], ["address", "Address"], ["tax_id", "Tax id (SIREN/SIRET/ICE)"],
-  ["vat_number", "VAT number"], ["email", "Email"], ["phone", "Phone"], ["iban", "IBAN"]];
-const AMOUNT_FIELDS = [["subtotal", "Subtotal (HT)"], ["discount", "Discount"], ["shipping", "Shipping"],
-  ["total", "Total (TTC)"], ["amount_paid", "Amount paid"], ["amount_due", "Amount due"]];
-const OTHER_FIELDS = [["payment_terms", "Payment terms"], ["payment_details", "Payment details"], ["notes", "Notes"]];
+const DOC_FIELDS = [["document_type", "Type"], ["invoice_number", "N° de facture"], ["invoice_date", "Date de facture"],
+  ["due_date", "Échéance"], ["purchase_order", "Bon de commande"], ["currency", "Devise"], ["language", "Langue"]];
+const PARTY_FIELDS = [["name", "Raison sociale"], ["address", "Adresse"], ["ice", "ICE"], ["if_number", "IF (Identifiant fiscal)"],
+  ["rc", "RC"], ["patente", "Patente"], ["cnss", "CNSS"], ["tax_id", "SIREN / SIRET"], ["vat_number", "N° TVA intracom."],
+  ["email", "Email"], ["phone", "Téléphone"], ["iban", "RIB / IBAN"]];
+const AMOUNT_FIELDS = [["subtotal", "Total HT"], ["discount", "Remise"], ["shipping", "Frais de port / transport"],
+  ["total", "Total TTC"], ["amount_paid", "Acompte / déjà réglé"], ["amount_due", "Net à payer"]];
+const OTHER_FIELDS = [["payment_terms", "Mode / conditions de règlement"], ["payment_details", "Coordonnées bancaires"],
+  ["notes", "Notes (dont montant en lettres)"]];
 const NUMERIC = new Set(["subtotal", "discount", "shipping", "total", "amount_paid", "amount_due", "rate", "base", "amount",
   "quantity", "unit_price", "tax_rate"]);
-const TAX_COLS = [["label", "Label"], ["rate", "Rate %"], ["base", "Base"], ["amount", "Amount"]];
-const ITEM_COLS = [["reference", "Ref."], ["description", "Description"], ["quantity", "Qty"], ["unit", "Unit"],
-  ["unit_price", "Unit price"], ["discount", "Disc."], ["tax_rate", "VAT %"], ["amount", "Amount"]];
+const TAX_COLS = [["label", "Libellé"], ["rate", "Taux %"], ["base", "Base HT"], ["amount", "Montant"]];
+const ITEM_COLS = [["reference", "Réf."], ["description", "Désignation"], ["quantity", "Qté"], ["unit", "Unité"],
+  ["unit_price", "PU HT"], ["discount", "Remise"], ["tax_rate", "TVA %"], ["amount", "Montant HT"]];
 
 function fieldMeta(path) {
   const v = current.validation || {};
@@ -320,12 +322,12 @@ function renderForm(inv) {
     inputRow(prefix + k, l, prefix ? (d[prefix.slice(0, -1)] || {})[k] : d[k])).join("")}</div>`;
   f.innerHTML =
     sec("Document", fields(DOC_FIELDS)) +
-    sec("Supplier", fields(PARTY_FIELDS, "vendor.")) +
-    sec("Customer", fields(PARTY_FIELDS, "customer.")) +
-    sec("Line items", tableRows("line_items", d.line_items || [], ITEM_COLS)) +
-    sec("VAT breakdown", tableRows("taxes", d.taxes || [], TAX_COLS)) +
-    sec("Totals", fields(AMOUNT_FIELDS)) +
-    sec("Payment", fields(OTHER_FIELDS));
+    sec("Fournisseur", fields(PARTY_FIELDS, "vendor.")) +
+    sec("Client", fields(PARTY_FIELDS, "customer.")) +
+    sec("Lignes de facture", tableRows("line_items", d.line_items || [], ITEM_COLS)) +
+    sec("Détail TVA", tableRows("taxes", d.taxes || [], TAX_COLS)) +
+    sec("Totaux", fields(AMOUNT_FIELDS)) +
+    sec("Règlement", fields(OTHER_FIELDS));
   $$(".locate", f).forEach((b) => (b.onclick = (e) => { e.preventDefault(); showEvidence(b.dataset.path); }));
   $$("input[data-path], select[data-path]", f).forEach((el) => el.addEventListener("focus", () => showEvidence(el.dataset.path, false)));
   $$(".rm", f).forEach((b) => (b.onclick = () => b.closest("tr").remove()));

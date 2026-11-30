@@ -27,6 +27,8 @@ from PIL import Image
 VL_URL = os.getenv("PADDLEOCR_VL_URL", "http://127.0.0.1:8082/v1")
 VL_MODEL = os.getenv("PADDLEOCR_VL_MODEL", "PaddleOCR-VL-1.6")
 MAX_CONCURRENCY = int(os.getenv("PADDLEOCR_VL_CONCURRENCY", "2"))
+# UVDoc unwarping for curved/perspective-distorted photos (slower on CPU; off for flat scans).
+UNWARP = os.getenv("PADDLEOCR_UNWARP", "false").lower() in ("1", "true", "yes")
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 log = logging.getLogger("ocr-service")
@@ -43,7 +45,7 @@ def pipeline():
         _pipeline = PaddleOCRVL(pipeline_version="v1.6", vl_rec_backend="llama-cpp-server",
                                 vl_rec_server_url=VL_URL, vl_rec_api_model_name=VL_MODEL,
                                 vl_rec_max_concurrency=MAX_CONCURRENCY,
-                                use_doc_orientation_classify=True, use_doc_unwarping=False)
+                                use_doc_orientation_classify=True, use_doc_unwarping=UNWARP)
     return _pipeline
 
 

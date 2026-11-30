@@ -41,6 +41,7 @@ FIELDS = {
     "pdf_dpi":                ("PDF_DPI", "200"),            # fallback render DPI; scans use their own resolution (150-300)
     "pdf_digital_mode":       ("PDF_DIGITAL_MODE", "text"),  # text | text+image
     "pdf_max_pages":          ("PDF_MAX_PAGES", "20"),
+    "deskew":                 ("DESKEW", "true"),            # straighten tilted scans/photos before OCR
     "max_images_per_request": ("MAX_IMAGES_PER_REQUEST", "4"),
     "request_timeout":        ("REQUEST_TIMEOUT", "300"),
     # Stage 5: verification

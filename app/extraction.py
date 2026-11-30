@@ -10,7 +10,7 @@ ids it read them from; this module resolves those ids to page/box evidence and n
 import logging
 import time
 
-from . import config, db, ingest, layout, metrics, verification
+from . import config, db, ingest, layout, metrics, repair, verification
 from .documents import Page, load_pages
 from .providers import PROVIDERS, ExtractionError, Result, image_part, text_part
 from .schema import (DATE_FIELDS, HEADER_PROMPT, HEADER_SCHEMA, ITEM_KEYS, ITEM_NUMBERS, ITEMS_PROMPT,
@@ -235,13 +235,15 @@ def run(file_bytes: bytes, mime: str, cfg: dict, invoice: dict, on_stage=lambda 
     except OSError as e:  # PIL could not decode an image
         raise ExtractionError(f"Could not read image: {e}")
     data, sources = assemble(header, items, document)
+    repair_issues = repair.apply(data, sources, document, data.get("language"))
     metrics.stage_done("extracting", t)
 
     t = time.perf_counter()
     on_stage("verifying")
     validation = verification.verify(
         data, sources, document, invoice_id=invoice["id"], cfg=cfg,
-        extra_issues=ocr_warnings + _ingest_warnings(invoice) + verification.quality_issues(document))
+        extra_issues=ocr_warnings + _ingest_warnings(invoice) + verification.quality_issues(document)
+        + repair_issues)
     metrics.stage_done("verifying", t)
 
     tokens = lambda attr: (sum(getattr(r, attr) or 0 for r in calls)  # noqa: E731

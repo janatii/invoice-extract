@@ -26,7 +26,8 @@ VAT_RATES = {
     "IT": {22, 10, 5, 4, 0}, "LU": {17, 16, 14, 13, 8, 7, 3, 0}, "NL": {21, 9, 0}, "PT": {23, 13, 6, 0},
     "CH": {8.1, 3.8, 2.6, 0}, "IE": {23, 13.5, 9, 4.8, 0},
 }
-_EXEMPTION = re.compile(r"exon[ée]r|293\s*b|auto-?liquidation|reverse\s+charge|tva\s+non\s+applicable|"
+_TIMBRE = re.compile(r"timbre", re.I)   # Moroccan droit de timbre: 0.25 % of the TTC amount on cash payments
+_EXEMPTION = re.compile(r"exon[ée]r|suspension\s+de\s+(la\s+)?tva|en\s+suspension|art(icle)?\.?\s*9[12]|293\s*b|auto-?liquidation|reverse\s+charge|tva\s+non\s+applicable|"
                         r"vat\s+exempt|exempt(ed)?\s+from\s+vat|art(icle)?\.?\s*262|hors\s+champ", re.I)
 _ISO_CURRENCIES = {"EUR", "USD", "GBP", "CHF", "MAD", "CAD", "AUD", "JPY", "CNY", "INR", "XOF", "XAF", "TND",
                    "DZD", "SEK", "NOK", "DKK", "PLN", "CZK", "HUF", "RON", "BGN", "TRY", "AED", "SAR", "BRL",
@@ -43,6 +44,20 @@ _EU_VAT = {
 def _close(a: float, b: float, n: int = 1) -> bool:
     """Equal within rounding: a cent per summed term, or 0.2 % of the amount."""
     return abs(a - b) <= max(0.011 * max(1, n), abs(b) * 0.002)
+
+
+def _digit_hint(expected: list[float], printed: float) -> str:
+    """' (looks like a dropped or extra digit: 450 vs 4500)' when printed is ~10x off one candidate."""
+    for c in expected:
+        for f in (10, 0.1, 100, 0.01):
+            if c and _close(c * f, printed):
+                return f" (looks like a dropped or extra digit: {_money(c)} vs {_money(printed)}; check the scan)"
+    return ""
+
+
+def _page_of(sources: dict, path: str) -> int | None:
+    pages = [e.get("page") for e in (sources.get(path) or {}).get("evidence") or [] if e.get("page")]
+    return pages[0] if pages else None
 
 
 def _num(v):
@@ -82,6 +97,13 @@ class _Report:
 
 # ---------------------------------------------------------------- tax ids
 
+# Moroccan identifiers: digits only, after removing spaces/dots.
+MA_IDS = {"ice": (r"\d{15}", "ICE"), "if_number": (r"\d{6,8}", "IF"), "cnss": (r"\d{7,9}", "CNSS"),
+          "patente": (r"\d{7,9}", "Patente"), "rc": (r"\d{1,7}", "RC")}
+MA_ID_HELP = {"ice": "15 digits", "if_number": "6 to 8 digits", "cnss": "7 to 9 digits", "patente": "7 to 9 digits",
+              "rc": "a number of up to 7 digits (city optional)"}
+
+
 def _luhn(digits: str) -> bool:
     total = 0
     for i, ch in enumerate(reversed(digits)):
@@ -94,6 +116,8 @@ def check_tax_id(value: str | None) -> tuple[str | None, bool | None, str]:
     """-> (kind, valid, message). valid None = format not recognized."""
     if not value:
         return None, None, ""
+    if re.match(r"\s*HR[AB]\s*\d", str(value), re.I):   # German Handelsregister, not a Croatian VAT number
+        return None, None, f"German commercial register number: {value}"
     v = re.sub(r"[\s.\-/]", "", str(value).upper())
     v = re.sub(r"^(SIRET|SIREN|ICE|TVA|VAT|NO|N°|NUMÉRO|NUMERO|:)+", "", v)
     if re.fullmatch(r"\d{14}", v):
@@ -125,13 +149,28 @@ def check_tax_id(value: str | None) -> tuple[str | None, bool | None, str]:
     return None, None, f"Unrecognized tax id format: {value}"
 
 
-def _country(data: dict) -> str | None:
-    vendor = data.get("vendor") or {}
-    for v in (vendor.get("vat_number"), vendor.get("tax_id")):
+def _party_country(p: dict) -> str | None:
+    """MA when the party prints an ICE, FR for a French VAT number / SIREN / SIRET, else None."""
+    if p.get("ice") or p.get("if_number"):
+        return "MA"
+    for v in (p.get("vat_number"), p.get("tax_id")):
         kind, ok, _ = check_tax_id(v)
         if kind and kind.startswith("VAT "):
             return kind[4:]
-        if kind in ("SIREN", "SIRET"):
+        if kind in ("SIREN", "SIRET") and ok:
+            return "FR"
+    return None
+
+
+def _country(data: dict) -> str | None:
+    vendor = data.get("vendor") or {}
+    if vendor.get("ice") or vendor.get("if_number"):
+        return "MA"
+    for v in (vendor.get("vat_number"), vendor.get("tax_id")):
+        kind, ok, _ = check_tax_id(v)
+        if kind and kind.startswith("VAT ") and ok:
+            return kind[4:]
+        if kind in ("SIREN", "SIRET") and ok:   # an invalid 9-digit id (US EIN...) says nothing
             return "FR"
         if kind == "ICE":
             return "MA"
@@ -151,9 +190,13 @@ def _found(original, text: str | None) -> bool:
     o, t = _canon(original), _canon(text)
     if o and o in t:
         return True
-    od, td = re.sub(r"\D", "", o), re.sub(r"\D", "", t)
-    if len(od) >= 3 and od in td and not re.search(r"[a-z]{3,}", o):  # numbers/dates printed differently
-        return True
+    od = re.sub(r"\D", "", o)
+    if len(od) >= 3 and not re.search(r"[a-z]{3,}", o):  # numbers/dates printed differently, same line
+        # per line / table cell: digits run together across the whole document match almost anything
+        if any(od in re.sub(r"\D", "", part) for part in re.split(r"\n| \| ", str(text))):
+            return True
+    if not re.search(r"[^\W\d_]{3,}", o):
+        return False  # numbers/dates/ids: matched above or not at all ("2026" alone proves nothing)
     ow = [w for w in re.split(r"\W+", o) if len(w) > 2]
     return bool(ow) and sum(w in t for w in ow) / len(ow) >= 0.8  # multi-line names/addresses
 
@@ -194,9 +237,11 @@ def _mandatory(doc_type: str) -> list[str]:
 def _arithmetic(r: _Report, d: dict, sources: dict, text: str):
     items = d.get("line_items") or []
     sub, total = _num(d.get("subtotal")), _num(d.get("total"))
-    disc, ship = _num(d.get("discount")) or 0, _num(d.get("shipping")) or 0
-    taxes = d.get("taxes") or []
-    tax_sum = sum(_num(t.get("amount")) or 0 for t in taxes)
+    disc, ship = abs(_num(d.get("discount")) or 0), _num(d.get("shipping")) or 0   # discounts print as -620 or 620
+    all_taxes = d.get("taxes") or []
+    tax_sum = sum(_num(t.get("amount")) or 0 for t in all_taxes)
+    timbres = [(i, t) for i, t in enumerate(all_taxes) if _TIMBRE.search(t.get("label") or "")]
+    taxes = [t for t in all_taxes if not _TIMBRE.search(t.get("label") or "")]   # VAT lines only
 
     # line: quantity x unit price (- discount) = amount
     for i, it in enumerate(items):
@@ -204,6 +249,7 @@ def _arithmetic(r: _Report, d: dict, sources: dict, text: str):
         if None in (q, p, a):
             continue
         dsc, rate = _num(it.get("discount")), _num(it.get("tax_rate"))
+        dsc = abs(dsc) if dsc else dsc   # "−€50.00" and "50.00" are the same line discount
         pct = (sources.get(f"line_items[{i}]") or {}).get("discount_percent")
         cands = [q * p]
         if dsc:
@@ -214,7 +260,24 @@ def _arithmetic(r: _Report, d: dict, sources: dict, text: str):
         if rate:
             cands += [c * (1 + rate / 100) for c in list(cands)]
         ok = any(_close(c, a) for c in cands)
-        r.check("line_math", ok, [f"line_items[{i}]"], f"Line {i + 1}: {q} × {_money(p)} ≠ {_money(a)}")
+        page = _page_of(sources, f"line_items[{i}]")
+        r.check("line_math", ok, [f"line_items[{i}]"],
+                f"Line {i + 1}{f' (page {page})' if page else ''}: {q} × {_money(p)} ≠ {_money(a)}"
+                + ("" if ok else _digit_hint(cands, a)))
+
+    # quantity/unit shift or cut-off columns: values the line math needs are missing
+    no_qty = [i for i, it in enumerate(items) if _num(it.get("quantity")) is None
+              and _num(it.get("unit_price")) is not None and _num(it.get("amount")) is not None]
+    if no_qty:
+        r.issue("line_quantity_missing", "warning",
+                f"Quantity missing on line(s) {', '.join(str(i + 1) for i in no_qty[:10])}: "
+                "quantity × unit price = amount can't be checked", [f"line_items[{i}]" for i in no_qty])
+    described = [i for i, it in enumerate(items) if it.get("description")]
+    no_amount = [i for i in described if _num(items[i].get("amount")) is None]
+    if len(no_amount) >= 2 and len(no_amount) * 2 >= len(described):
+        r.issue("column_missing", "warning",
+                f"Line amount missing on {len(no_amount)} of {len(described)} lines: the rightmost column may be "
+                "cut off (tilted, curved or cropped page)", [f"line_items[{i}]" for i in no_amount])
 
     # subtotal vs sum of line amounts
     amounts = [_num(it.get("amount")) for it in items]
@@ -226,7 +289,8 @@ def _arithmetic(r: _Report, d: dict, sources: dict, text: str):
             ok = any(_close(s, t, len(amounts)) for t in targets)
             r.check("subtotal_vs_lines", ok, ["subtotal"] + [f"line_items[{i}]" for i in range(len(items))],
                     f"Sum of line amounts {_money(s)} does not match "
-                    + " or ".join(f"{n} {_money(x)}" for n, x in (("subtotal", sub), ("total", total)) if x is not None))
+                    + " or ".join(f"{n} {_money(x)}" for n, x in (("subtotal", sub), ("total", total)) if x is not None)
+                    + ("" if ok else _digit_hint([s], targets[0])))
         else:
             r.check("subtotal_vs_lines", None, [])
     else:
@@ -234,8 +298,22 @@ def _arithmetic(r: _Report, d: dict, sources: dict, text: str):
         if items:
             r.issue("lines_incomplete", "info", "Some line items have no amount; line sum not checked.")
 
+    # droit de timbre = 0.25 % (or the printed rate) of the amount including VAT
+    for i, t in timbres:
+        amount = _num(t.get("amount"))
+        if amount is None or sub is None:
+            continue
+        vat = sum(_num(x.get("amount")) or 0 for x in taxes)
+        rate = _num(t.get("rate")) or 0.25
+        rates = {rate, rate / 100, 0.25}   # "0,25" without % is read as a fraction (25 %) by to_rate
+        bases = [_num(t.get("base"))] if _num(t.get("base")) is not None else             [sub + vat, sub - disc + vat, sub - disc + ship + vat] + ([total - amount] if total is not None else [])
+        r.check("timbre_math", any(_close(b * x / 100, amount) for b in bases for x in rates), [f"taxes[{i}].amount"],
+                f"Droit de timbre {_money(amount)} ≠ {rate:g} % of {_money(bases[0])}", severity="warning")
+
     # VAT per rate: base x rate = amount
-    for i, t in enumerate(taxes):
+    idx = {id(t): i for i, t in enumerate(all_taxes)}
+    for t in taxes:
+        i = idx[id(t)]
         rate, amount, base = _num(t.get("rate")), _num(t.get("amount")), _num(t.get("base"))
         if rate is None or amount is None:
             r.check("vat_math", None, [])
@@ -260,7 +338,7 @@ def _arithmetic(r: _Report, d: dict, sources: dict, text: str):
     if taxes and all(b is not None for b in bases) and sub is not None:
         s = sum(bases)
         ok = any(_close(s, x, len(bases)) for x in (sub, sub - disc, sub + ship, sub - disc + ship))
-        r.check("vat_bases_vs_subtotal", ok, ["subtotal"] + [f"taxes[{i}].base" for i in range(len(taxes))],
+        r.check("vat_bases_vs_subtotal", ok, ["subtotal"] + [f"taxes[{idx[id(t)]}].base" for t in taxes],
                 f"VAT bases add up to {_money(s)}, subtotal is {_money(sub)}", severity="warning")
     else:
         r.check("vat_bases_vs_subtotal", None, [])
@@ -268,7 +346,8 @@ def _arithmetic(r: _Report, d: dict, sources: dict, text: str):
     # total = subtotal (- discount) (+ shipping) + taxes
     if sub is None and taxes and all(b is not None for b in bases):
         sub = sum(bases)
-    exempt = bool(_EXEMPTION.search(text or "")) or (taxes and all((_num(t.get("rate")) or 0) == 0 for t in taxes))
+    mentions = " ".join([text or ""] + [str(d.get(k) or "") for k in ("notes", "payment_terms")])
+    exempt = bool(_EXEMPTION.search(mentions)) or (taxes and all((_num(t.get("rate")) or 0) == 0 for t in taxes))
     if total is not None and sub is not None:
         cands = [sub + tax_sum, sub - disc + tax_sum, sub + ship + tax_sum, sub - disc + ship + tax_sum]
         ok = any(_close(c, total) for c in cands)
@@ -279,7 +358,9 @@ def _arithmetic(r: _Report, d: dict, sources: dict, text: str):
             msg = (f"Subtotal {_money(sub)} + taxes {_money(tax_sum)}"
                    + (f" - discount {_money(disc)}" if disc else "") + (f" + shipping {_money(ship)}" if ship else "")
                    + f" does not give total {_money(total)}")
-        r.check("total_math", ok, ["total", "subtotal"] + [f"taxes[{i}].amount" for i in range(len(taxes))], msg)
+        if not ok:
+            msg += _digit_hint(cands, total)
+        r.check("total_math", ok, ["total", "subtotal"] + [f"taxes[{i}].amount" for i in range(len(all_taxes))], msg)
     else:
         r.check("total_math", None, [])
     if not taxes and exempt:
@@ -301,7 +382,7 @@ def _tax_rules(r: _Report, d: dict):
     if country and country in VAT_RATES:
         for i, t in enumerate(d.get("taxes") or []):
             rate = _num(t.get("rate"))
-            if rate is not None:
+            if rate is not None and not _TIMBRE.search(t.get("label") or ""):
                 r.check("vat_rate_known", rate in VAT_RATES[country], [f"taxes[{i}].rate"],
                         f"VAT rate {rate:g} % is not a {country} rate ({', '.join(f'{x:g}' for x in sorted(VAT_RATES[country]))})",
                         severity="warning")
@@ -315,6 +396,7 @@ def _tax_rules(r: _Report, d: dict):
 
     for party, sev in (("vendor", "error"), ("customer", "warning")):
         p = d.get(party) or {}
+        french = _party_country(p) == "FR" or (party == "vendor" and country == "FR")
         for key in ("tax_id", "vat_number"):
             v = p.get(key)
             if not v:
@@ -323,10 +405,27 @@ def _tax_rules(r: _Report, d: dict):
             if ok is None:
                 r.check("tax_id_format", None, [])
                 r.issue("tax_id_unrecognized", "info", f"{party.title()} {key}: {msg}", [f"{party}.{key}"])
+            elif not ok and kind in ("SIREN", "SIRET") and not french:
+                # a 9/14-digit id on a non-French party (Moroccan, US...) is not necessarily a SIREN/SIRET
+                r.check("tax_id_format", None, [])
+                r.issue("tax_id_unrecognized", "info", f"{party.title()} {key} {v}: not a valid SIREN/SIRET "
+                        "(fine if it is not a French id)", [f"{party}.{key}"])
             else:
                 r.check("tax_id_format", ok, [f"{party}.{key}"], f"{party.title()} {msg}", severity=sev)
-    vt = re.sub(r"\W", "", ((d.get("vendor") or {}).get("vat_number") or (d.get("vendor") or {}).get("tax_id") or "").upper())
-    ct = re.sub(r"\W", "", ((d.get("customer") or {}).get("vat_number") or (d.get("customer") or {}).get("tax_id") or "").upper())
+        for key, (pattern, label) in MA_IDS.items():
+            v = p.get(key)
+            if not v:
+                continue
+            digits = re.sub(r"\D", "", v)
+            ok = bool(re.fullmatch(pattern, digits))
+            r.check("tax_id_format", ok, [f"{party}.{key}"], f"{party.title()} {label} '{v}' should be {MA_ID_HELP[key]}",
+                    severity=sev if key == "ice" else "warning")
+    if country == "MA" or _party_country(d.get("vendor") or {}) == "MA":
+        if not (d.get("vendor") or {}).get("ice"):
+            r.issue("ice_missing", "warning", "Vendor ICE missing (mandatory on Moroccan invoices)", ["vendor.ice"])
+    def _id(p):
+        return re.sub(r"\W", "", (p.get("ice") or p.get("vat_number") or p.get("tax_id") or "").upper())
+    vt, ct = _id(d.get("vendor") or {}), _id(d.get("customer") or {})
     if vt and ct:
         r.check("parties_distinct", vt != ct, ["vendor.tax_id", "customer.tax_id"],
                 "Vendor and customer have the same tax id: parties swapped or misread", code="conflict_parties")
@@ -434,7 +533,7 @@ def verify(data: dict, sources: dict, document: dict | None, *, invoice_id: int 
 
     if invoice_id is not None and data.get("invoice_number"):
         vendor = data.get("vendor") or {}
-        dups = db.find_duplicates(data["invoice_number"], vendor.get("vat_number") or vendor.get("tax_id"),
+        dups = db.find_duplicates(data["invoice_number"], vendor.get("ice") or vendor.get("vat_number") or vendor.get("tax_id"),
                                   vendor.get("name"), invoice_id)
         r.check("duplicate_invoice", not dups, ["invoice_number"],
                 f"Possible duplicate: invoice number {data['invoice_number']} from the same supplier already "

@@ -8,6 +8,8 @@
                  (embedded OCR text can hold errors like 0/O, 1/l; our OCR re-reads the image)
 - Scans are rendered at the resolution of the embedded image (clamped to 150-300 dpi), so a
   300 dpi scan keeps its detail and a 96 dpi one is not upscaled for nothing.
+- Scans and photos are deskewed (small tilts, up to 10°; 90° turns are handled by OCR) so table rows
+  stay aligned and the rightmost columns are not lost.
 - Every rendered page/photo gets a quality check (blur, contrast, resolution); problems become
   verification warnings and lower the confidence of fields read from that page.
 """
@@ -38,7 +40,7 @@ class Page:
     info: dict = field(default_factory=dict)
 
     def summary(self) -> dict:
-        s = {"page": self.number, "kind": self.kind, **self.info}
+        s = {"page": self.number, "kind": self.kind, **{k: v for k, v in self.info.items() if k != "deskew_sizes"}}
         if self.dpi:
             s["dpi"] = self.dpi
         if self.quality.get("flags"):
@@ -128,6 +130,58 @@ def image_quality(data: bytes, native_dpi: int | None = None) -> dict:
     return {"blur": round(blur, 1), "contrast": round(contrast, 1), "width": w, "height": h, "flags": flags}
 
 
+# ---------------------------------------------------------------- deskew
+
+def skew_angle(data: bytes, max_angle: float = 10.0) -> float:
+    """Small rotation (degrees, PIL convention: positive = counter-clockwise) that makes text lines
+    horizontal: the angle whose horizontal ink profile is sharpest. 90° turns are left to OCR."""
+    with Image.open(io.BytesIO(data)) as img:
+        g = img.convert("L")
+        g = g.resize((800, max(1, round(g.height * 800 / g.width))), Image.BILINEAR) if g.width > 800 else g.copy()
+    a = np.asarray(g, dtype=np.float32)
+    lo, hi = np.percentile(a, [1, 99])
+    if hi - lo < 20:
+        return 0.0
+    ink = Image.fromarray(((a < (lo + hi) / 2) * 255).astype(np.uint8))
+
+    def score(angle: float) -> float:
+        rows = np.asarray(ink.rotate(angle, resample=Image.NEAREST, fillcolor=0), dtype=np.float32).sum(axis=1)
+        return float(np.var(np.diff(rows)))
+
+    coarse = {round(x, 2): score(x) for x in np.arange(-max_angle, max_angle + 0.01, 0.5)}
+    best = max(coarse, key=coarse.get)
+    fine = {round(x, 2): score(x) for x in np.arange(best - 0.4, best + 0.41, 0.1)}
+    best = max(fine, key=fine.get)
+    return best if abs(best) >= 0.3 and fine[best] > coarse.get(0.0, 0) * 1.05 else 0.0
+
+
+def deskew(data: bytes) -> tuple[bytes, float]:
+    """-> (straightened PNG, angle applied); the input unchanged when it is already straight."""
+    angle = skew_angle(data)
+    if not angle:
+        return data, 0.0
+    with Image.open(io.BytesIO(data)) as img:
+        out = img.convert("RGB").rotate(angle, resample=Image.BICUBIC, expand=True, fillcolor=(255, 255, 255))
+        buf = io.BytesIO()
+        out.save(buf, format="PNG")
+    return buf.getvalue(), angle
+
+
+def _straighten(page: "Page", cfg: dict) -> None:
+    if str(cfg.get("deskew", "true")).lower() not in ("1", "true", "yes") or page.image is None:
+        return
+    try:
+        with Image.open(io.BytesIO(page.image)) as img:
+            size = list(img.size)
+        page.image, angle = deskew(page.image)
+        with Image.open(io.BytesIO(page.image)) as img:
+            new_size = list(img.size)
+    except Exception:  # best effort: a page we can't analyse is sent as is
+        return
+    if angle:   # sizes let stage 3 map OCR boxes back onto the original page
+        page.info.update(deskew=angle, deskew_sizes=[size, new_size])
+
+
 # ---------------------------------------------------------------- loading
 
 def is_pdf(data: bytes, mime: str | None) -> bool:
@@ -150,7 +204,11 @@ def _load_image(data: bytes) -> Page:
 
 def load_pages(data: bytes, mime: str | None, cfg: dict) -> list[Page]:
     if not is_pdf(data, mime):
-        return [_load_image(data)]
+        page = _load_image(data)
+        _straighten(page, cfg)
+        if page.info.get("deskew"):
+            page.quality = image_quality(page.image, page.native_dpi)
+        return [page]
 
     from .layout import native_layout  # stage 3 representation for digital pages
 
@@ -181,6 +239,7 @@ def load_pages(data: bytes, mime: str | None, cfg: dict) -> list[Page]:
                 page.native_dpi = native
                 page.dpi = max(MIN_DPI, min(MAX_DPI, native)) if native else fallback_dpi
                 page.image = p.get_pixmap(dpi=page.dpi).tobytes("png")
+                _straighten(page, cfg)
                 page.quality = image_quality(page.image, native)
             pages.append(page)
     return pages

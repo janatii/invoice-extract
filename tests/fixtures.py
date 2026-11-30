@@ -104,7 +104,7 @@ def _blocks(prompt: str) -> list[tuple[str, str]]:
     for line in prompt.splitlines():
         m = re.match(r"\[(p\d+-[a-z]\d+)\] (.*)", line)
         if m:
-            table = m.group(1) if m.group(2) == "TABLE" else None
+            table = m.group(1) if m.group(2).startswith("TABLE") else None
             if not table:
                 out.append((m.group(1), m.group(2)))
             continue

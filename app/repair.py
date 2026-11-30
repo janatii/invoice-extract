@@ -1,0 +1,357 @@
+"""Stage 4b, deterministic repairs of the model output, run between extraction and verification.
+
+The model reads; these rules fix known structural slips without inventing values. A repair only uses
+what is printed (the model's own original strings, or text found in the document), keeps the printed
+original in `sources`, and is reported as an issue so the reviewer sees what changed:
+
+    quantity/unit shift   "8 hrs" or "2" landed in unit with quantity null -> quantity 8, unit "hr"
+    quantity from row     quantity missing, but the cited row prints n with n x unit_price = amount
+    taxes[] pollution     only statutory taxes stay; shipping/freight and discount lines move to their
+                          fields; subtotal/total/other lines are dropped
+    explicit 0 shipping   "Shipping: $0.00" / "FREE" printed but left null -> 0 (null when not printed)
+    stamps                PAID / RECEIVED / COPY... glued to invoice_number, purchase_order; a due date
+                          read from a RECEIVED stamp is cleared
+    unsupported values    optional fields (due_date, purchase_order, tax ids) that appear nowhere in the
+                          document text are cleared instead of being kept as likely hallucinations
+"""
+import copy
+import re
+
+from . import layout
+from .schema import clean_text, to_number
+
+# ---------------------------------------------------------------- quantity / unit
+
+UNIT_ALIASES = {
+    "hr": ["h", "hr", "hrs", "hour", "hours", "heure", "heures", "hre", "hres"],
+    "day": ["day", "days", "j", "jour", "jours", "jr", "jrs"],
+    "month": ["mo", "mth", "month", "months", "mois"],
+    "pc": ["pc", "pcs", "pce", "pces", "piece", "pieces", "pièce", "pièces"],
+    "unit": ["u", "un", "unit", "units", "unité", "unités", "unite", "unites", "ea", "each"],
+    "kg": ["kg", "kgs", "kilo", "kilos"],
+    "l": ["l", "lt", "litre", "litres", "liter", "liters"],
+    "m2": ["m2", "m²", "sqm"],
+    "set": ["set", "sets", "lot", "lots"],
+}
+_UNIT = {alias: canon for canon, aliases in UNIT_ALIASES.items() for alias in aliases}
+_NUM = r"[-+]?\d+(?:[.,]\d+)?"
+
+
+def normalize_unit(u: str | None) -> str | None:
+    """'hrs' -> 'hr', 'Pcs.' -> 'pc'; unknown units are kept as printed (trimmed)."""
+    u = clean_text(u)
+    if not u:
+        return None
+    key = u.lower().rstrip(".").strip()
+    return _UNIT.get(key, u)
+
+
+def split_quantity(text: str | None) -> tuple[str | None, str | None]:
+    """'8 hrs' -> ('8', 'hrs'), '2' -> ('2', None), 'hrs' -> (None, 'hrs'), '2x' -> ('2', None).
+    Anything else (several numbers, numbers inside words) -> (None, None): left alone."""
+    t = clean_text(text)
+    if not t:
+        return None, None
+    t = re.sub(r"^[x×]\s*|\s*[x×]$", "", t, flags=re.I)
+    m = re.fullmatch(rf"({_NUM})\s*([^\d\s][^\d]*)?", t)
+    if m:
+        return m.group(1), clean_text(m.group(2))
+    if not re.search(r"\d", t):
+        return None, t
+    return None, None
+
+
+def _fix_item(item: dict, orig: dict, lang: str | None) -> str | None:
+    """Mutates item; returns a description of the repair, or None."""
+    q_num, q_unit = split_quantity(orig.get("quantity"))
+    u_num, u_unit = split_quantity(orig.get("unit"))
+    before = (item.get("quantity"), item.get("unit"))
+    if q_num is not None:
+        qty, unit = q_num, q_unit or u_unit
+    elif u_num is not None and (not clean_text(orig.get("quantity")) or (q_unit and not u_unit)):
+        qty, unit = u_num, u_unit or q_unit          # quantity printed in the unit column
+    else:                                            # nothing to move; keep what normalization read
+        qty, unit = before[0], u_unit or q_unit or before[1]
+    item["quantity"] = to_number(qty, lang) if isinstance(qty, str) else qty
+    item["unit"] = normalize_unit(unit)
+    if (item["quantity"], item["unit"]) == before:
+        return None
+    return f"quantity/unit {orig.get('quantity')!r}/{orig.get('unit')!r} -> {item['quantity']}/{item['unit']!r}"
+
+
+def _close(a: float, b: float) -> bool:
+    return abs(a - b) <= max(0.011, abs(b) * 0.002)
+
+
+def _quantity_from_row(item: dict, src: dict, lang: str | None):
+    """Quantity missing: find n in the cited row text with n x unit_price = amount."""
+    p, a = item.get("unit_price"), item.get("amount")
+    if not isinstance(p, (int, float)) or not isinstance(a, (int, float)) or not p:
+        return None
+    text = " ".join(e.get("text") or "" for e in src.get("evidence") or [])
+    for cell in re.split(r"\s*\|\s*", text):
+        n = to_number(cell, lang) if re.fullmatch(rf"{_NUM}\s*[^\d|]{{0,8}}", cell.strip()) else None
+        if isinstance(n, (int, float)) and n > 0 and not _close(n, p) and not _close(n, a) and _close(n * p, a):
+            return n
+    return None
+
+
+def fix_line_items(data: dict, sources: dict, lang: str | None) -> list[dict]:
+    issues = []
+    for i, it in enumerate(data.get("line_items") or []):
+        src = sources.get(f"line_items[{i}]") or {}
+        orig = src.get("original_value") if isinstance(src.get("original_value"), dict) else {}
+        msg = _fix_item(it, orig, lang)
+        if it.get("quantity") is None:
+            n = _quantity_from_row(it, src, lang)
+            if n is not None:
+                it["quantity"] = n
+                msg = f"quantity {n} read from the row (× unit price = amount)"
+        if msg:
+            src.setdefault("repairs", []).append(msg)
+            src["normalized_value"] = dict(it)
+            issues.append({"code": "repaired_quantity_unit", "severity": "info", "fields": [f"line_items[{i}]"],
+                           "message": f"Line {i + 1}: {msg}"})
+    return issues
+
+
+# ---------------------------------------------------------------- taxes / shipping / discount
+
+_TAX = re.compile(r"\b(t\.?v\.?a|vat|tax(e|es)?|gst|hst|pst|qst|tps|tvq|iva|mwst|ust|igst|cgst|sgst|"
+                  r"sales\s+tax|excise|accises?|droits?\s+de\s+timbre)\b", re.I)
+_SHIP = re.compile(r"\b(shipping|freight|delivery|carriage|postage|s\s*&\s*h|handling|frais\s+de\s+port|port|"
+                   r"livraison|transport|exp[ée]dition|fret)\b", re.I)
+_DISC = re.compile(r"\b(discount|remise|rabais|ristourne|escompte|r[ée]duction|promo(tion)?|coupon|rebate)\b", re.I)
+_SUMMARY = re.compile(r"\b(sub-?\s?total|total|net|balance|amount\s+due|montant|deposit|acompte|paid|pay[ée]|"
+                      r"solde|reste)\b", re.I)
+
+
+def classify_summary_line(label: str | None, has_rate: bool) -> str:
+    """-> tax | shipping | discount | summary | other"""
+    s = label or ""
+    if _TAX.search(s) or re.search(r"zero[- ]rated|exempt|exon[ée]r", s, re.I):
+        return "tax"
+    if _SHIP.search(s):
+        return "shipping"
+    if _DISC.search(s):
+        return "discount"
+    if _SUMMARY.search(s):
+        return "summary"
+    return "tax" if has_rate else "other"   # a rated line ("Sales | 8.25 %", "Intra-EU zero-rated") is a tax
+
+
+def _move(data: dict, sources: dict, field: str, value, src: dict | None, label: str, issues: list):
+    value = abs(value) if isinstance(value, (int, float)) else value
+    if value is None:
+        return
+    if data.get(field) is None:
+        data[field] = value
+        sources[field] = {**copy.deepcopy(src or {}), "normalized_value": value, "moved_from_taxes": label}
+        issues.append({"code": f"{field}_from_taxes", "severity": "info", "fields": [field],
+                       "message": f"'{label}' was listed as a tax; moved to {field} ({value:g})"})
+    elif not _close(data[field], value):
+        issues.append({"code": f"{field}_conflict", "severity": "warning", "fields": [field],
+                       "message": f"'{label}' ({value:g}) was listed as a tax and differs from {field} {data[field]:g}"})
+
+
+def clean_taxes(data: dict, sources: dict) -> list[dict]:
+    issues, kept = [], []
+    for i, t in enumerate(data.get("taxes") or []):
+        label = (sources.get(f"taxes[{i}].label") or {}).get("original_value") or t.get("label")
+        if label == "Tax" and not (sources.get(f"taxes[{i}].label") or {}).get("original_value"):
+            label = ""   # placeholder added by normalize()
+        kind = classify_summary_line(label, t.get("rate") is not None)
+        amount_src = sources.get(f"taxes[{i}].amount")
+        if kind == "tax":
+            kept.append(i)
+        elif kind in ("shipping", "discount"):
+            _move(data, sources, kind, t.get("amount") if t.get("amount") is not None else t.get("base"),
+                  amount_src, label, issues)
+        else:
+            issues.append({"code": "taxes_non_statutory", "severity": "warning" if kind == "other" else "info",
+                           "fields": ["taxes"],
+                           "message": f"Removed '{label}' from taxes: not a statutory tax"
+                                      + (f" (amount {t['amount']:g})" if isinstance(t.get("amount"), (int, float)) else "")})
+    if len(kept) != len(data.get("taxes") or []):
+        old = data.get("taxes") or []
+        moved = {}
+        for new, oldi in enumerate(kept):
+            for k in ("label", "rate", "base", "amount"):
+                if f"taxes[{oldi}].{k}" in sources:
+                    moved[f"taxes[{new}].{k}"] = sources[f"taxes[{oldi}].{k}"]
+        for k in [k for k in sources if k.startswith("taxes[")]:
+            del sources[k]
+        sources.update(moved)
+        data["taxes"] = [old[i] for i in kept]
+    return issues
+
+
+_CUR = r"(?:[$€£]|EUR|USD|GBP|CHF|MAD|DHS?|CAD)"
+_AMOUNT = (rf"(?:{_CUR}\s*)?\(?-?\d{{1,3}}(?:[ .,\u202f\u00a0]?\d{{3}})*[.,]\d{{2}}(?![\d.,/])\)?(?:\s*{_CUR})?"
+           rf"|{_CUR}\s*\d+(?![\d.,/])|\d+\s*{_CUR}")
+_SHIP_AMOUNT = re.compile(rf"{_SHIP.pattern}[^|:\d\n]{{0,25}}?[:|\-–]?\s*(?P<amt>{_AMOUNT}|free|gratuite?|offerte?)", re.I)
+
+
+def shipping_from_text(document: dict, lang: str | None) -> tuple[float | None, dict | None]:
+    """Shipping printed in the totals area ("Shipping: $0.00", "Frais de port | 0,00 €", "Livraison offerte").
+    Text blocks and short table rows only: a line-item table row is not a shipping summary."""
+    for pg in reversed(document.get("pages", [])):
+        for b in pg.get("blocks", []):
+            if b["type"] == "table":
+                lines = [(" | ".join(r), r_i) for r_i, r in enumerate(b.get("rows") or [])
+                         if sum(bool(c.strip()) for c in r) <= 3]
+            else:
+                lines = [(b.get("text") or "", None)]
+            for text, row in lines:
+                m = _SHIP_AMOUNT.search(text)
+                if not m:
+                    continue
+                printed = m.group("amt")
+                value = 0 if re.fullmatch(r"free|gratuite?|offerte?", printed, re.I) else to_number(printed, lang)
+                if value is None:
+                    continue
+                ev = {"page": pg["page"], "block": b["id"], "bbox": b.get("bbox"), "text": text}
+                if row is not None:
+                    ev["row"] = row
+                return abs(value), {"original_value": printed.strip(), "normalized_value": abs(value),
+                                    "evidence": [ev], "cited": [b["id"]], "recovered_from_text": True}
+    return None, None
+
+
+def fix_discount_sign(data: dict, sources: dict) -> list[dict]:
+    """Invoice-level discount is an amount subtracted from the subtotal: printed "-620.00" -> 620."""
+    d = data.get("discount")
+    if isinstance(d, (int, float)) and d < 0:
+        data["discount"] = -d
+        if "discount" in sources:
+            sources["discount"]["normalized_value"] = -d
+    return []
+
+
+def fix_shipping(data: dict, sources: dict, document: dict, lang: str | None) -> list[dict]:
+    if data.get("shipping") is not None:
+        return []
+    value, src = shipping_from_text(document, lang)
+    if value is None:
+        return []   # not printed: stays null
+    data["shipping"] = value
+    sources["shipping"] = src
+    return [{"code": "shipping_from_text", "severity": "info", "fields": ["shipping"],
+             "message": f"Shipping printed as '{src['original_value']}' on page {src['evidence'][0]['page']}; "
+                        f"set to {value:g}"}]
+
+
+# ---------------------------------------------------------------- stamps and annotations
+
+STAMP_WORDS = (r"paid|pay[ée]e?|acquitt[ée]e?|received|re[çc]ue?|copy|copie|duplicate|duplicata|original|void|"
+               r"annul[ée]e?|approved|approuv[ée]e?|entered|posted|scanned|confidential|draft|brouillon")
+_STAMP_EDGE = re.compile(rf"^(?:(?:{STAMP_WORDS})\b[\s:\-–/]*)+|(?:[\s:\-–/]*\b(?:{STAMP_WORDS}))+$", re.I)
+_STAMP_ONLY = re.compile(rf"^\W*(?:{STAMP_WORDS})(?:\W+(?:{STAMP_WORDS}))*\W*$", re.I)
+_RECEIVED = re.compile(r"\b(received|re[çc]ue?|entered|posted|scanned)\b", re.I)
+
+
+def stamps_in(document: dict) -> list[tuple[int, str]]:
+    """Short text blocks that are only stamp words ("PAID", "COPY", "REÇU LE")."""
+    out = []
+    for pg in document.get("pages", []):
+        for b in pg.get("blocks", []):
+            t = (b.get("text") or "").strip()
+            if t and len(t) <= 40 and (_STAMP_ONLY.match(t) or re.match(rf"^\W*(?:{STAMP_WORDS})\b.{{0,25}}$", t, re.I)
+                                      and _RECEIVED.search(t)):
+                out.append((pg["page"], t))
+    return out
+
+
+def fix_stamps(data: dict, sources: dict, document: dict) -> list[dict]:
+    issues = []
+    for k in ("invoice_number", "purchase_order"):
+        v = data.get(k)
+        if not v:
+            continue
+        cleaned = clean_text(_STAMP_EDGE.sub("", v))
+        if cleaned and cleaned != v and re.search(r"\d", cleaned):
+            data[k] = cleaned
+            if k in sources:
+                sources[k]["normalized_value"] = cleaned
+                sources[k].setdefault("repairs", []).append("stamp text removed")
+            issues.append({"code": "stamp_removed", "severity": "info", "fields": [k],
+                           "message": f"{k.replace('_', ' ').capitalize()} '{v}' contained stamp text; kept '{cleaned}'"})
+    due_orig = (sources.get("due_date") or {}).get("original_value")
+    if data.get("due_date") and due_orig and _RECEIVED.search(due_orig):
+        issues.append({"code": "due_date_from_stamp", "severity": "warning", "fields": ["due_date"],
+                       "message": f"Due date '{due_orig}' was read from a received/entry stamp; cleared"})
+        data["due_date"] = None
+        sources["due_date"]["normalized_value"] = None
+    amt_orig = (sources.get("amount_due") or {}).get("original_value")
+    if amt_orig and re.search(rf"\b({STAMP_WORDS})\b", amt_orig, re.I):
+        issues.append({"code": "stamp_overlap", "severity": "warning", "fields": ["amount_due"],
+                       "message": f"Amount due '{amt_orig}' overlaps a stamp; check the digits"})
+    found = stamps_in(document)
+    if found:
+        issues.append({"code": "stamp_detected", "severity": "info", "fields": [],
+                       "message": "Stamp/annotation on the document: "
+                                  + ", ".join(f"'{t}' (page {p})" for p, t in found[:5])})
+    return issues
+
+
+# ---------------------------------------------------------------- identifiers
+
+def fix_ids(data: dict, sources: dict) -> list[dict]:
+    """An 'ICE' that isn't 15 digits (a US EIN, a SIREN...) goes to tax_id when that is empty."""
+    issues = []
+    for party in ("vendor", "customer"):
+        p = data.get(party) or {}
+        ice = p.get("ice")
+        if ice and len(re.sub(r"\D", "", ice)) != 15 and not p.get("tax_id"):
+            p["tax_id"], p["ice"] = ice, None
+            if f"{party}.ice" in sources:
+                sources[f"{party}.tax_id"] = {**sources.pop(f"{party}.ice"), "moved_from": f"{party}.ice"}
+            issues.append({"code": "ice_moved", "severity": "info", "fields": [f"{party}.tax_id"],
+                           "message": f"{party.title()} id '{ice}' is not a 15-digit ICE; kept as tax id"})
+    return issues
+
+
+# ---------------------------------------------------------------- unsupported optional values
+
+OPTIONAL_CHECKED = ["due_date", "purchase_order"] + [f"{p}.{k}" for p in ("vendor", "customer") for k in
+                                                     ("ice", "if_number", "rc", "patente", "cnss", "tax_id", "vat_number")]
+
+
+def drop_unsupported(data: dict, sources: dict, document: dict) -> list[dict]:
+    """Optional fields whose printed value appears nowhere in the document text are cleared (kept in sources
+    for the reviewer). Only when every page has text; mandatory fields are left to verification."""
+    from .verification import _evidence_status
+    if not layout.has_full_text(document):
+        return []
+    text = layout.full_text(document)
+    dropped = []
+    for path in OPTIONAL_CHECKED:
+        head, _, sub = path.partition(".")
+        holder = data.get(head) if sub else data
+        key = sub or head
+        if not isinstance(holder, dict) or holder.get(key) in (None, ""):
+            continue
+        src = sources.get(path)
+        if src and _evidence_status(src, text, True) == "not_found":
+            holder[key] = None
+            src["normalized_value"] = None
+            src["dropped_unsupported"] = True
+            dropped.append(path)
+    if not dropped:
+        return []
+    return [{"code": "unsupported_value_dropped", "severity": "warning", "fields": dropped,
+             "message": "Not printed on the document, cleared (originals kept in sources): " + ", ".join(dropped)}]
+
+
+# ---------------------------------------------------------------- entry point
+
+def apply(data: dict, sources: dict, document: dict, lang: str | None = None) -> list[dict]:
+    """Mutates data and sources in place; returns the issues to show the reviewer."""
+    issues = fix_line_items(data, sources, lang)
+    issues += clean_taxes(data, sources)
+    issues += fix_discount_sign(data, sources)
+    issues += fix_shipping(data, sources, document, lang)
+    issues += fix_stamps(data, sources, document)
+    issues += fix_ids(data, sources)
+    issues += drop_unsupported(data, sources, document)
+    return issues
