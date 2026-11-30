@@ -1,0 +1,61 @@
+<!doctype html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Créer un compte — Facturo</title>
+<link rel="icon" href="/static/favicon.svg" type="image/svg+xml">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=Space+Grotesk:wght@500;600;700&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="/static/css/base.css">
+<link rel="stylesheet" href="/static/css/site.css">
+</head>
+<body>
+<div class="auth">
+  <aside>
+    <a class="brand" href="/"><img src="/static/favicon.svg" width="30" height="30" alt=""><span>Facturo</span></a>
+    <div>
+      <span class="pill">Essai gratuit</span>
+      <h1>10 factures offertes pour juger sur pièce.</h1>
+      <p>Importez vos vraies factures fournisseurs et voyez ce que Facturo en extrait, avant de choisir une formule.</p>
+    </div>
+    <ul class="perks">
+      <li><span class="ic">10</span><span><b>10 extractions complètes</b><br><span>ICE, IF, TVA, lignes de détail, vérification et export.</span></span></li>
+      <li><span class="ic">0</span><span><b>Sans carte bancaire</b><br><span>Rien à payer pour essayer, aucun prélèvement ensuite.</span></span></li>
+      <li><span class="ic"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3 4 6v6c0 4.5 3.4 8 8 9 4.6-1 8-4.5 8-9V6z"/></svg></span><span><b>Vos factures restent privées</b><br><span>Chaque compte ne voit que ses propres documents.</span></span></li>
+    </ul>
+  </aside>
+
+  <main>
+    <div class="top">Déjà un compte ? <a href="/connexion"><b>Se connecter</b></a></div>
+    <div class="box">
+      <h2>Créer votre compte</h2>
+      <p class="muted" style="margin:0">Moins d'une minute. Vos 10 factures sont disponibles immédiatement.</p>
+
+      <p id="closed" class="form-error" hidden style="margin-top:24px">Les inscriptions sont fermées sur cette installation. Demandez un accès à votre administrateur.</p>
+
+      <form id="auth-form" data-mode="signup" novalidate>
+        <div class="two">
+          <label class="field">Prénom<input name="first_name" autocomplete="given-name" required></label>
+          <label class="field">Nom<input name="last_name" autocomplete="family-name" required></label>
+        </div>
+        <label class="field">E-mail professionnel<input name="email" type="email" autocomplete="email" placeholder="vous@entreprise.ma" required></label>
+        <div class="two">
+          <label class="field">Raison sociale<input name="company" autocomplete="organization"></label>
+          <label class="field"><span>ICE <small>(facultatif)</small></span><input name="ice" inputmode="numeric" placeholder="15 chiffres" maxlength="20"></label>
+        </div>
+        <label class="field">Téléphone <small>(facultatif)</small><input name="phone" type="tel" autocomplete="tel" placeholder="+212"></label>
+        <label class="field">Mot de passe<input name="password" type="password" autocomplete="new-password" minlength="8" required><small>8 caractères minimum, dont un chiffre.</small></label>
+        <label class="check"><input type="checkbox" name="accept"><span>J'accepte les <a href="#">CGU</a> et la <a href="#">politique de confidentialité</a>.</span></label>
+        <p id="form-error" class="form-error" role="alert" hidden></p>
+        <button class="btn lg" type="submit">Créer mon compte et essayer</button>
+        <p class="fine">Sans carte bancaire · Sans engagement</p>
+      </form>
+    </div>
+  </main>
+</div>
+<script src="/static/js/common.js"></script>
+<script src="/static/js/auth.js"></script>
+</body>
+</html>

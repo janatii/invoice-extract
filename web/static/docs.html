@@ -1,0 +1,482 @@
+<!doctype html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Documentation développeur — Facturo</title>
+<link rel="icon" href="/static/favicon.svg" type="image/svg+xml">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=Space+Grotesk:wght@500;600;700&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="/static/css/base.css">
+<link rel="stylesheet" href="/static/css/docs.css">
+</head>
+<body>
+<header class="docs-top">
+  <div class="wrap">
+    <div style="display:flex;align-items:center;gap:6px">
+      <a class="brand" href="/app"><img src="/static/favicon.svg" width="28" height="28" alt=""><span>Facturo</span></a>
+      <span class="tag">Développeurs</span>
+    </div>
+    <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+      <nav class="lang-switch" aria-label="Langue / Language">
+        <a href="/docs/fr" data-docs-lang="fr" aria-current="page" lang="fr">FR</a>
+        <a href="/docs/en" data-docs-lang="en" lang="en">EN</a>
+      </nav>
+      <a class="btn ghost" href="/app#webhook">Configurer mon webhook</a>
+      <a class="btn" href="/app">Retour à l'application</a>
+    </div>
+  </div>
+</header>
+
+<div class="wrap docs">
+  <nav class="toc" aria-label="Sommaire">
+    <b>Sommaire</b>
+    <ol>
+      <li><a href="#apercu">Aperçu</a></li>
+      <li><a href="#demarrage">Démarrage rapide</a></li>
+      <li><a href="#evenements">Événements</a></li>
+      <li><a href="#requete">La requête HTTP</a></li>
+      <li><a href="#contenu">Contenu (payload)</a></li>
+      <li><a href="#signature">Vérifier la signature</a></li>
+      <li><a href="#authentification">Authentification</a></li>
+      <li><a href="#reponses">Réponses et nouvelles tentatives</a></li>
+      <li><a href="#doublons">Doublons et mises à jour</a></li>
+      <li><a href="#erp">Intégrer à votre ERP</a></li>
+      <li><a href="#tester">Tester</a></li>
+      <li><a href="#depannage">Dépannage</a></li>
+      <li><a href="#securite">Bonnes pratiques</a></li>
+    </ol>
+  </nav>
+
+  <main class="doc">
+    <h1>Recevoir vos factures dans votre ERP</h1>
+    <p class="lead">Dès qu'une facture est validée dans Facturo, nous l'envoyons à votre système en JSON par un appel HTTP (webhook). Cette page explique comment le recevoir, l'authentifier et l'enregistrer dans votre comptabilité.</p>
+
+    <div class="mine" id="mine" hidden>
+      <b>Votre configuration</b>
+      <span id="mine-url"></span>
+      <span id="mine-auth"></span>
+      <span id="mine-last"></span>
+    </div>
+
+    <section id="apercu">
+      <h2>Aperçu</h2>
+      <div class="flow" aria-label="Circuit d'une facture">
+        <span class="box">Import<small>PDF, scan, photo</small></span><span class="arrow">→</span>
+        <span class="box">Extraction<small>OCR + contrôles</small></span><span class="arrow">→</span>
+        <span class="box">Validation<small>par vous ou automatique</small></span><span class="arrow">→</span>
+        <span class="box">POST signé<small>vers votre URL</small></span><span class="arrow">→</span>
+        <span class="box">Votre ERP<small>écriture d'achat</small></span>
+      </div>
+      <ul>
+        <li>Un appel <b>par facture validée</b>, au format JSON, en <code>POST</code>.</li>
+        <li>Chaque appel est <b>signé</b> (HMAC-SHA256 avec votre secret) et peut porter en plus une <b>authentification</b> de votre choix : jeton Bearer, HTTP Basic, en-tête personnalisé ou OAuth2.</li>
+        <li>En cas d'erreur ou de délai dépassé, nous <b>réessayons 5 fois</b> sur environ 18 minutes. L'historique affiche l'état de chaque envoi et permet de renvoyer une facture.</li>
+        <li>Une facture est validée soit quand vous cliquez sur <b>Valider</b>, soit automatiquement si la « Vérification avant validation » est désactivée dans votre compte.</li>
+      </ul>
+    </section>
+
+    <section id="demarrage">
+      <h2>Démarrage rapide</h2>
+      <ol class="steps-n">
+        <li><span>Créez sur votre serveur une adresse HTTPS publique qui accepte un <code>POST</code> JSON, par exemple <code>https://erp.votre-societe.ma/webhooks/facturo</code>.</span></li>
+        <li><span>Dans Facturo, ouvrez <b>Compte › Webhook et authentification</b>, collez l'URL et cliquez sur <b>Enregistrer</b>. Un <b>secret de signature</b> est créé : copiez-le dans la configuration de votre serveur.</span></li>
+        <li><span>Si votre serveur exige une authentification (jeton, mot de passe, OAuth2…), choisissez-la dans le même onglet.</span></li>
+        <li><span>Côté serveur, <a href="#signature">vérifiez la signature</a>, enregistrez la facture, puis répondez <code>200</code> en moins de 10 secondes.</span></li>
+        <li><span>Cliquez sur <b>Envoyer un test</b> : vous recevez un événement <code>invoice.test</code>. Validez ensuite une vraie facture pour recevoir un <code>invoice.validated</code>.</span></li>
+      </ol>
+    </section>
+
+    <section id="evenements">
+      <h2>Événements</h2>
+      <table class="ref">
+        <thead><tr><th>Événement</th><th>Quand</th><th>Contenu</th></tr></thead>
+        <tbody>
+          <tr><td><code>invoice.validated</code></td><td>Une facture passe à l'état validé : bouton Valider, enregistrement d'une correction qui la rend valide, ou validation automatique. Aussi envoyé par le bouton <b>Envoyer</b> de l'historique.</td><td>La facture complète (voir <a href="#contenu">Contenu</a>).</td></tr>
+          <tr><td><code>invoice.test</code></td><td>Bouton <b>Envoyer un test</b> du compte.</td><td>Une facture d'exemple réduite (<code>id</code> = 0). À accepter avec un <code>200</code> sans l'enregistrer.</td></tr>
+        </tbody>
+      </table>
+      <p>Lisez le type dans l'en-tête <code>X-Facturo-Event</code> ou dans le champ <code>event</code> du corps, et ignorez (en répondant <code>200</code>) les types que vous ne connaissez pas : d'autres événements pourront s'ajouter.</p>
+    </section>
+
+    <section id="requete">
+      <h2>La requête HTTP</h2>
+      <div class="code"><span class="lang">http</span><button class="copy" type="button">Copier</button><pre><code>POST /webhooks/facturo HTTP/1.1
+Host: erp.votre-societe.ma
+Content-Type: application/json
+User-Agent: Facturo-Webhook/1.0
+X-Facturo-Event: invoice.validated
+X-Facturo-Delivery: 5f0c2a8e9b7d4c1e8a6f3b2d1c0e9f8a
+X-Facturo-Timestamp: 1796071200
+X-Facturo-Signature: sha256=8c1f…e42a
+Authorization: Bearer …            (selon l'authentification choisie)
+
+{"event": "invoice.validated", "sent_at": "…", "invoice": {…}}</code></pre></div>
+      <table class="ref">
+        <thead><tr><th>En-tête</th><th>Description</th></tr></thead>
+        <tbody>
+          <tr><td><code>X-Facturo-Event</code></td><td>Type d'événement : <code>invoice.validated</code> ou <code>invoice.test</code>.</td></tr>
+          <tr><td><code>X-Facturo-Delivery</code></td><td>Identifiant unique de cette tentative d'envoi (change à chaque tentative). Utile pour vos journaux.</td></tr>
+          <tr><td><code>X-Facturo-Timestamp</code></td><td>Heure de l'envoi, en secondes Unix (UTC). Fait partie de la signature.</td></tr>
+          <tr><td><code>X-Facturo-Signature</code></td><td><code>sha256=</code> suivi du HMAC-SHA256 hexadécimal de <code>&lt;timestamp&gt;.&lt;corps brut&gt;</code>, clé = votre secret.</td></tr>
+          <tr><td><code>Authorization</code> ou votre en-tête</td><td>Présent si vous avez choisi une authentification (voir <a href="#authentification">Authentification</a>).</td></tr>
+        </tbody>
+      </table>
+      <p>Le corps est en UTF-8. Les appels ne suivent pas les redirections : donnez l'URL finale. Votre URL doit être joignable depuis Internet ; les adresses de réseaux privés sont refusées.</p>
+    </section>
+
+    <section id="contenu">
+      <h2>Contenu (payload)</h2>
+      <div class="code"><span class="lang">json</span><button class="copy" type="button">Copier</button><pre><code>{
+  "event": "invoice.validated",
+  "sent_at": "2026-11-30T10:00:00+00:00",
+  "invoice": {
+    "id": 42,
+    "filename": "facture_atlas_0412.pdf",
+    "mime_type": "application/pdf",
+    "status": "validated",
+    "confidence": 0.93,
+    "edited": true,
+    "invoice_number": "F-2026-0412",
+    "invoice_date": "2026-11-18",
+    "vendor_name": "Atlas Distribution SARL",
+    "vendor_tax_id": "001523874000062",
+    "total": 5628.0,
+    "currency": "MAD",
+    "created_at": "2026-11-30T09:41:12+00:00",
+    "updated_at": "2026-11-30T09:59:58+00:00",
+    "reviewed_at": "2026-11-30T09:59:58+00:00",
+    "reviewed_by": "sara@atlas.ma",
+    "review_policy": "always",
+    "validation": {
+      "status": "validated", "confidence": 0.93, "errors": 0, "warnings": 1,
+      "issues": [{"code": "timbre_math", "severity": "warning",
+                  "message": "…", "fields": ["taxes"]}]
+    },
+    "data": {
+      "document_type": "invoice",
+      "invoice_number": "F-2026-0412",
+      "invoice_date": "2026-11-18",
+      "due_date": "2026-12-18",
+      "purchase_order": "BC-2211",
+      "currency": "MAD",
+      "language": "fr",
+      "vendor": {
+        "name": "Atlas Distribution SARL",
+        "address": "Zone industrielle, Aïn Sebaâ, Casablanca",
+        "ice": "001523874000062", "if_number": "40218876", "rc": "389211",
+        "patente": null, "cnss": null, "tax_id": null, "vat_number": null,
+        "email": null, "phone": "+212 522 00 00 00", "iban": null
+      },
+      "customer": { "name": "Votre Société SA", "ice": "002114560000038", "…": "…" },
+      "line_items": [
+        {"reference": "RAM-A4", "description": "Ramettes A4", "quantity": 40, "unit": "pc",
+         "unit_price": 40.0, "discount": null, "tax_rate": 20.0, "amount": 1600.0},
+        {"reference": null, "description": "Toner HP 85A", "quantity": 6, "unit": "pc",
+         "unit_price": 490.0, "discount": null, "tax_rate": 20.0, "amount": 2940.0}
+      ],
+      "subtotal": 4690.0,
+      "taxes": [{"label": "TVA", "rate": 20.0, "base": 4690.0, "amount": 938.0}],
+      "discount": null,
+      "shipping": 150.0,
+      "total": 5628.0,
+      "amount_paid": null,
+      "amount_due": 5628.0,
+      "payment_terms": "Virement à 30 jours",
+      "payment_details": "RIB 011 780 0000 1234567890 12",
+      "notes": "Arrêtée la présente facture à la somme de cinq mille six cent vingt-huit dirhams"
+    }
+  }
+}</code></pre></div>
+
+      <h3>Champs de <code>invoice</code></h3>
+      <table class="ref">
+        <thead><tr><th>Champ</th><th>Type</th><th>Description</th></tr></thead>
+        <tbody>
+          <tr><td><code>id</code></td><td>entier</td><td>Identifiant Facturo de la facture. <b>Clé à utiliser</b> pour éviter les doublons.</td></tr>
+          <tr><td><code>filename</code>, <code>mime_type</code></td><td>texte</td><td>Nom et type du fichier importé.</td></tr>
+          <tr><td><code>status</code></td><td>texte</td><td>Toujours <code>validated</code> pour cet événement.</td></tr>
+          <tr><td><code>confidence</code></td><td>nombre 0-1</td><td>Confiance globale de l'extraction.</td></tr>
+          <tr><td><code>edited</code></td><td>booléen</td><td>Vrai si un utilisateur a corrigé des champs.</td></tr>
+          <tr><td><code>invoice_number</code>, <code>invoice_date</code>, <code>vendor_name</code>, <code>vendor_tax_id</code>, <code>total</code>, <code>currency</code></td><td>divers</td><td>Résumé pratique, repris de <code>data</code>. <code>vendor_tax_id</code> = ICE du fournisseur, à défaut son n° de TVA ou SIREN.</td></tr>
+          <tr><td><code>created_at</code>, <code>updated_at</code></td><td>date-heure ISO 8601</td><td>Import et dernière modification (UTC).</td></tr>
+          <tr><td><code>reviewed_at</code>, <code>reviewed_by</code></td><td>date-heure, texte</td><td>Qui a cliqué sur Valider et quand ; <code>null</code> en validation automatique.</td></tr>
+          <tr><td><code>review_policy</code></td><td>texte</td><td><code>always</code> (validée par un utilisateur) ou <code>never</code> (validée automatiquement).</td></tr>
+          <tr><td><code>validation</code></td><td>objet</td><td>Résultat des contrôles : <code>errors</code>, <code>warnings</code> et la liste <code>issues</code> (<code>code</code>, <code>severity</code> = error | warning | info, <code>message</code>, <code>fields</code>). En validation automatique, une facture peut arriver avec des erreurs : à vous de décider si vous la bloquez.</td></tr>
+          <tr><td><code>data</code></td><td>objet</td><td>Les données de la facture, détaillées ci-dessous.</td></tr>
+        </tbody>
+      </table>
+
+      <h3>Champs de <code>invoice.data</code></h3>
+      <p>Les montants sont des nombres (point décimal, sans séparateur de milliers), les dates sont au format <code>AAAA-MM-JJ</code>, les taux sont en pourcentage (<code>20</code> = 20 %). Un champ absent de la facture vaut <code>null</code>.</p>
+      <table class="ref">
+        <thead><tr><th>Champ</th><th>Type</th><th>Description</th></tr></thead>
+        <tbody>
+          <tr><td><code>document_type</code></td><td>texte</td><td><code>invoice</code> (facture), <code>credit_note</code> (avoir), <code>receipt</code> (reçu), <code>quote</code> (devis) ou <code>other</code>. Un avoir se comptabilise à l'inverse d'une facture.</td></tr>
+          <tr><td><code>invoice_number</code></td><td>texte</td><td>Numéro de facture tel qu'imprimé.</td></tr>
+          <tr><td><code>invoice_date</code>, <code>due_date</code></td><td>date</td><td>Date de facture et échéance.</td></tr>
+          <tr><td><code>purchase_order</code></td><td>texte</td><td>N° de bon de commande, s'il est imprimé.</td></tr>
+          <tr><td><code>currency</code></td><td>texte</td><td>Code ISO 4217 : <code>MAD</code>, <code>EUR</code>, <code>USD</code>…</td></tr>
+          <tr><td><code>language</code></td><td>texte</td><td>Langue principale du document (<code>fr</code>, <code>ar</code>, <code>en</code>…).</td></tr>
+          <tr><td><code>vendor</code>, <code>customer</code></td><td>objet</td><td>Fournisseur et client : <code>name</code> (raison sociale), <code>address</code>, <code>ice</code> (15 chiffres), <code>if_number</code> (identifiant fiscal), <code>rc</code>, <code>patente</code>, <code>cnss</code>, <code>tax_id</code> (SIREN/SIRET pour un fournisseur français), <code>vat_number</code> (TVA intracommunautaire), <code>email</code>, <code>phone</code>, <code>iban</code> (RIB/IBAN).</td></tr>
+          <tr><td><code>line_items[]</code></td><td>liste</td><td>Lignes : <code>reference</code>, <code>description</code> (désignation), <code>quantity</code>, <code>unit</code>, <code>unit_price</code> (PU HT), <code>discount</code> (remise de la ligne, telle qu'imprimée), <code>tax_rate</code> (taux de TVA), <code>amount</code> (montant HT de la ligne).</td></tr>
+          <tr><td><code>subtotal</code></td><td>nombre</td><td>Total HT.</td></tr>
+          <tr><td><code>taxes[]</code></td><td>liste</td><td>Détail de la TVA par taux : <code>label</code>, <code>rate</code>, <code>base</code> (base HT), <code>amount</code>. Peut aussi contenir le droit de timbre.</td></tr>
+          <tr><td><code>discount</code>, <code>shipping</code></td><td>nombre</td><td>Remise globale et frais de port / transport.</td></tr>
+          <tr><td><code>total</code></td><td>nombre</td><td>Total TTC.</td></tr>
+          <tr><td><code>amount_paid</code>, <code>amount_due</code></td><td>nombre</td><td>Acompte déjà réglé et net à payer.</td></tr>
+          <tr><td><code>payment_terms</code>, <code>payment_details</code></td><td>texte</td><td>Conditions / mode de règlement et coordonnées bancaires.</td></tr>
+          <tr><td><code>notes</code></td><td>texte</td><td>Mentions diverses, dont le montant en lettres.</td></tr>
+        </tbody>
+      </table>
+    </section>
+
+    <section id="signature">
+      <h2>Vérifier la signature</h2>
+      <p>La signature prouve que l'appel vient de Facturo et que le contenu n'a pas été modifié. Elle est toujours présente, quelle que soit l'authentification choisie.</p>
+      <ol>
+        <li>Lisez <code>X-Facturo-Timestamp</code>. Refusez l'appel s'il diffère de plus de <b>5 minutes</b> de votre horloge (protection contre le rejeu).</li>
+        <li>Calculez <code>HMAC-SHA256(secret, timestamp + "." + corps)</code> sur le <b>corps brut</b>, octet par octet, avant tout décodage JSON.</li>
+        <li>Comparez <code>"sha256=" + hex</code> avec <code>X-Facturo-Signature</code>, avec une comparaison en temps constant.</li>
+      </ol>
+      <div class="note warn"><b>Erreur fréquente</b>Ne recalculez pas la signature sur un JSON décodé puis ré-encodé : l'ordre des clés ou les espaces changent et la signature ne correspond plus. Utilisez le corps reçu tel quel.</div>
+
+      <div class="tabs-code">
+        <div class="tl" role="tablist"><button class="on" type="button">Python (Flask)</button><button type="button">PHP</button><button type="button">Node.js (Express)</button><button type="button">C# (.NET)</button></div>
+        <div class="code on"><button class="copy" type="button">Copier</button><pre><code>import hashlib, hmac, os, time
+from flask import Flask, abort, request
+
+app = Flask(__name__)
+SECRET = os.environ["FACTURO_SECRET"]          # whsec_… copié depuis Facturo
+
+@app.post("/webhooks/facturo")
+def facturo():
+    corps = request.get_data()                 # octets bruts
+    ts = request.headers.get("X-Facturo-Timestamp", "0")
+    if not ts.isdigit() or abs(time.time() - int(ts)) &gt; 300:
+        abort(401)
+    attendu = "sha256=" + hmac.new(SECRET.encode(), ts.encode() + b"." + corps,
+                                   hashlib.sha256).hexdigest()
+    if not hmac.compare_digest(attendu, request.headers.get("X-Facturo-Signature", "")):
+        abort(401)
+
+    evenement = request.get_json()
+    if evenement["event"] == "invoice.validated":
+        enregistrer_facture(evenement["invoice"])   # votre code (idempotent : clé invoice.id)
+    return "", 200</code></pre></div>
+        <div class="code"><button class="copy" type="button">Copier</button><pre><code>&lt;?php
+$secret = getenv('FACTURO_SECRET');
+$corps  = file_get_contents('php://input');            // corps brut
+$ts     = $_SERVER['HTTP_X_FACTURO_TIMESTAMP'] ?? '';
+$sig    = $_SERVER['HTTP_X_FACTURO_SIGNATURE'] ?? '';
+
+$attendu = 'sha256=' . hash_hmac('sha256', $ts . '.' . $corps, $secret);
+if (!ctype_digit($ts) || abs(time() - (int)$ts) &gt; 300 || !hash_equals($attendu, $sig)) {
+    http_response_code(401);
+    exit;
+}
+
+$evenement = json_decode($corps, true);
+if ($evenement['event'] === 'invoice.validated') {
+    enregistrer_facture($evenement['invoice']);          // votre code
+}
+http_response_code(200);</code></pre></div>
+        <div class="code"><button class="copy" type="button">Copier</button><pre><code>const crypto = require("crypto");
+const express = require("express");
+const app = express();
+const SECRET = process.env.FACTURO_SECRET;
+
+// express.raw : garder le corps brut pour la signature
+app.post("/webhooks/facturo", express.raw({ type: "application/json" }), (req, res) =&gt; {
+  const ts = req.get("X-Facturo-Timestamp") || "";
+  const sig = req.get("X-Facturo-Signature") || "";
+  const attendu = "sha256=" + crypto.createHmac("sha256", SECRET)
+    .update(ts + ".").update(req.body).digest("hex");
+  const ok = /^\d+$/.test(ts) &amp;&amp; Math.abs(Date.now() / 1000 - Number(ts)) &lt;= 300 &amp;&amp;
+    sig.length === attendu.length &amp;&amp; crypto.timingSafeEqual(Buffer.from(sig), Buffer.from(attendu));
+  if (!ok) return res.sendStatus(401);
+
+  const evenement = JSON.parse(req.body);
+  if (evenement.event === "invoice.validated") enregistrerFacture(evenement.invoice);
+  res.sendStatus(200);
+});
+
+app.listen(3000);</code></pre></div>
+        <div class="code"><button class="copy" type="button">Copier</button><pre><code>using System.Security.Cryptography;
+using System.Text;
+using System.Text.Json;
+
+var app = WebApplication.CreateBuilder(args).Build();
+var secret = Environment.GetEnvironmentVariable("FACTURO_SECRET")!;
+
+app.MapPost("/webhooks/facturo", async (HttpRequest req) =&gt;
+{
+    using var ms = new MemoryStream();
+    await req.Body.CopyToAsync(ms);
+    var corps = ms.ToArray();                                   // corps brut
+    var ts = req.Headers["X-Facturo-Timestamp"].ToString();
+    var sig = req.Headers["X-Facturo-Signature"].ToString();
+
+    if (!long.TryParse(ts, out var t) ||
+        Math.Abs(DateTimeOffset.UtcNow.ToUnixTimeSeconds() - t) &gt; 300)
+        return Results.Unauthorized();
+
+    using var hmac = new HMACSHA256(Encoding.UTF8.GetBytes(secret));
+    var donnees = Encoding.UTF8.GetBytes(ts + ".").Concat(corps).ToArray();
+    var attendu = "sha256=" + Convert.ToHexString(hmac.ComputeHash(donnees)).ToLowerInvariant();
+    if (!CryptographicOperations.FixedTimeEquals(Encoding.UTF8.GetBytes(attendu), Encoding.UTF8.GetBytes(sig)))
+        return Results.Unauthorized();
+
+    using var doc = JsonDocument.Parse(corps);
+    if (doc.RootElement.GetProperty("event").GetString() == "invoice.validated")
+        EnregistrerFacture(doc.RootElement.GetProperty("invoice"));   // votre code
+    return Results.Ok();
+});
+
+app.Run();</code></pre></div>
+      </div>
+      <p>Vous pouvez <b>régénérer</b> le secret à tout moment depuis votre compte : les appels suivants utilisent le nouveau secret immédiatement, pensez à mettre votre serveur à jour en même temps.</p>
+    </section>
+
+    <section id="authentification">
+      <h2>Authentification</h2>
+      <p>En plus de la signature, Facturo peut présenter les identifiants que votre serveur ou votre passerelle API attend. Choisissez-les dans <b>Compte › Webhook et authentification</b>.</p>
+      <table class="ref">
+        <thead><tr><th>Option</th><th>Ce que vous recevez</th><th>Quand l'utiliser</th></tr></thead>
+        <tbody>
+          <tr><td>Signature seule</td><td>Uniquement <code>X-Facturo-Signature</code>.</td><td>Vous contrôlez le code du récepteur et vérifiez la signature (recommandé).</td></tr>
+          <tr><td>Jeton Bearer</td><td><code>Authorization: Bearer &lt;votre jeton&gt;</code></td><td>Votre API ou passerelle attend un jeton fixe.</td></tr>
+          <tr><td>HTTP Basic</td><td><code>Authorization: Basic base64(utilisateur:mot de passe)</code></td><td>Serveur web ou proxy protégé par mot de passe.</td></tr>
+          <tr><td>En-tête personnalisé</td><td><code>&lt;Nom&gt;: &lt;valeur&gt;</code>, par exemple <code>X-Api-Key: …</code></td><td>Outil qui attend sa propre clé (ERP, outils no-code, API Gateway).</td></tr>
+          <tr><td>OAuth2</td><td><code>Authorization: Bearer &lt;jeton d'accès&gt;</code></td><td>Votre API est protégée par un serveur d'identité (Azure AD / Entra ID, Keycloak, Okta…).</td></tr>
+        </tbody>
+      </table>
+      <h3>OAuth2 (client credentials)</h3>
+      <p>Renseignez l'URL du jeton, le <code>client_id</code>, le <code>client_secret</code> et éventuellement le <code>scope</code>. Avant d'appeler votre webhook, Facturo demande un jeton :</p>
+      <div class="code"><span class="lang">http</span><button class="copy" type="button">Copier</button><pre><code>POST /oauth2/token HTTP/1.1
+Host: login.votre-societe.ma
+Content-Type: application/x-www-form-urlencoded
+Authorization: Basic base64(client_id:client_secret)     (ou dans le corps, selon votre choix)
+
+grant_type=client_credentials&amp;scope=factures.ecriture</code></pre></div>
+      <p>La réponse doit contenir <code>access_token</code> et, de préférence, <code>expires_in</code>. Le jeton est réutilisé jusqu'à son expiration (une heure par défaut) ; si votre webhook répond <code>401</code> ou <code>403</code>, un nouveau jeton est demandé à la tentative suivante.</p>
+      <p>Les valeurs secrètes (jeton, mot de passe, client_secret) restent masquées dans l'interface une fois enregistrées.</p>
+    </section>
+
+    <section id="reponses">
+      <h2>Réponses et nouvelles tentatives</h2>
+      <ul>
+        <li><b>Succès</b> : tout code <code>2xx</code> (<code>200</code>, <code>201</code>, <code>202</code>, <code>204</code>…). Le contenu de votre réponse est ignoré.</li>
+        <li><b>Échec</b> : tout autre code, une erreur réseau ou l'absence de réponse en <b>10 secondes</b>.</li>
+        <li>Après un échec, nous réessayons après <b>10 s, 1 min, 2 min, 5 min puis 10 min</b> (6 tentatives au total). Ensuite l'envoi passe en <b>erreur</b>.</li>
+        <li>Dans <b>Historique</b>, la colonne Webhook indique <code>envoyé</code>, <code>nouvel essai</code> (avec l'heure prévue) ou <code>erreur</code> ; survolez-la pour voir la dernière erreur. Le bouton <b>Envoyer</b> renvoie la facture immédiatement, avec ses données actuelles.</li>
+      </ul>
+      <div class="note"><b>Répondez vite</b>Enregistrez la facture dans une file ou une table d'attente et répondez <code>200</code> tout de suite ; faites les traitements longs (écritures, pièces jointes, notifications) après.</div>
+    </section>
+
+    <section id="doublons">
+      <h2>Doublons et mises à jour</h2>
+      <p>Une même facture peut vous parvenir plusieurs fois :</p>
+      <ul>
+        <li>une tentative a réussi chez vous mais la réponse s'est perdue (délai dépassé) : elle est renvoyée ;</li>
+        <li>la facture a été corrigée puis validée de nouveau ;</li>
+        <li>un utilisateur l'a renvoyée depuis l'historique.</li>
+      </ul>
+      <p>Utilisez <code>invoice.id</code> comme clé : <b>créez</b> la pièce si l'identifiant est nouveau, <b>mettez-la à jour</b> sinon (ou ignorez-la si elle est déjà comptabilisée). Gardez l'identifiant Facturo dans votre ERP, par exemple dans le champ « référence externe » de la pièce.</p>
+      <p>Pour repérer un doublon fournisseur (la même facture importée deux fois), comparez aussi <code>data.vendor.ice</code> + <code>data.invoice_number</code>. Facturo le signale déjà dans <code>validation.issues</code> (code <code>duplicate_invoice</code>).</p>
+    </section>
+
+    <section id="erp">
+      <h2>Intégrer à votre ERP</h2>
+      <h3>1. Retrouver le fournisseur</h3>
+      <p>Cherchez le tiers par <code>data.vendor.ice</code> (15 chiffres, identifiant le plus fiable au Maroc), puis par <code>if_number</code>, puis par <code>name</code>. S'il n'existe pas, créez-le avec la raison sociale, l'adresse, l'ICE, l'IF, le RC et le RIB reçus, ou placez la facture en attente.</p>
+
+      <h3>2. Passer l'écriture d'achat</h3>
+      <p>Exemple pour une facture d'achat au plan comptable marocain (CGNC). Les comptes sont donnés à titre indicatif : adaptez-les à votre plan et à la nature de l'achat.</p>
+      <table class="ref">
+        <thead><tr><th>Compte</th><th>Libellé</th><th>Débit</th><th>Crédit</th><th>Champ Facturo</th></tr></thead>
+        <tbody>
+          <tr><td>6111 / 6121 / 6125…</td><td>Achats (marchandises, matières, non stockés)</td><td>4 690,00</td><td></td><td><code>subtotal</code>, ou chaque <code>line_items[].amount</code></td></tr>
+          <tr><td>34552</td><td>État, TVA récupérable sur charges</td><td>938,00</td><td></td><td><code>taxes[].amount</code> (une ligne par taux)</td></tr>
+          <tr><td>4411</td><td>Fournisseurs</td><td></td><td>5 628,00</td><td><code>total</code></td></tr>
+        </tbody>
+      </table>
+      <ul>
+        <li>Pièce : <code>invoice_number</code>, date : <code>invoice_date</code>, échéance : <code>due_date</code>, tiers : le fournisseur trouvé à l'étape 1.</li>
+        <li>Frais de port (<code>shipping</code>) et remise globale (<code>discount</code>) : à ventiler selon vos règles (compte de transport, rabais obtenus…).</li>
+        <li>Avoir (<code>document_type = "credit_note"</code>) : inversez débit et crédit.</li>
+        <li>Devise : si <code>currency</code> n'est pas <code>MAD</code>, appliquez votre cours du jour.</li>
+        <li>Contrôle : vérifiez que <code>subtotal + somme(taxes.amount) ≈ total</code> (à quelques centimes près) avant de passer l'écriture.</li>
+      </ul>
+
+      <h3>3. Exemple de traitement</h3>
+      <div class="code"><span class="lang">python</span><button class="copy" type="button">Copier</button><pre><code>def enregistrer_facture(inv: dict) -&gt; None:
+    d = inv["data"]
+    if d["document_type"] not in ("invoice", "credit_note"):
+        return                                         # devis, reçus : ignorés
+    if erp.piece_existe(reference_externe=inv["id"]):
+        erp.mettre_a_jour(reference_externe=inv["id"], donnees=d)
+        return
+
+    fournisseur = (erp.tiers_par_ice(d["vendor"]["ice"])
+                   or erp.tiers_par_nom(d["vendor"]["name"])
+                   or erp.creer_tiers(d["vendor"]))
+    sens = -1 if d["document_type"] == "credit_note" else 1
+    lignes = [("6111", sens * d["subtotal"], 0)]
+    lignes += [("34552", sens * t["amount"], 0) for t in d["taxes"] if t["amount"]]
+    lignes += [("4411", 0, sens * d["total"])]
+
+    erp.creer_piece_achat(
+        journal="ACH", tiers=fournisseur, numero=d["invoice_number"],
+        date=d["invoice_date"], echeance=d["due_date"], devise=d["currency"],
+        lignes=lignes, reference_externe=inv["id"],
+        a_verifier=inv["validation"]["errors"] &gt; 0,   # validée automatiquement avec erreurs
+    )</code></pre></div>
+      <p>Besoin du fichier original (PDF ou image) dans votre GED ? Le nom du fichier est dans <code>filename</code> ; le téléchargement se fait depuis l'application (bouton <b>Original</b> de la facture).</p>
+    </section>
+
+    <section id="tester">
+      <h2>Tester</h2>
+      <ul>
+        <li><b>Envoyer un test</b> (Compte › Webhook et authentification) envoie un <code>invoice.test</code> et affiche la réponse de votre serveur.</li>
+        <li>Pour voir les requêtes avant d'écrire votre code, utilisez temporairement une URL d'inspection de requêtes publique, puis remplacez-la par la vôtre.</li>
+        <li>En développement, exposez votre serveur local par un tunnel HTTPS (ngrok, Cloudflare Tunnel…) : Facturo n'appelle que des adresses publiques.</li>
+        <li>Validez ensuite une facture réelle et suivez son état dans la colonne Webhook de l'<b>Historique</b>.</li>
+      </ul>
+    </section>
+
+    <section id="depannage">
+      <h2>Dépannage</h2>
+      <table class="ref">
+        <thead><tr><th>Erreur affichée</th><th>Cause probable</th><th>Solution</th></tr></thead>
+        <tbody>
+          <tr><td><code>HTTP 401</code> / <code>HTTP 403</code></td><td>Signature ou authentification refusée par votre serveur.</td><td>Vérifiez le secret (régénéré ?), que la signature est calculée sur le corps brut avec le timestamp, l'heure de votre serveur (NTP) et les identifiants choisis.</td></tr>
+          <tr><td><code>HTTP 404</code> / <code>HTTP 405</code></td><td>Mauvaise URL ou méthode non acceptée.</td><td>L'URL doit accepter <code>POST</code>. Pas de redirection : donnez l'URL finale (https, avec ou sans « / » final selon votre serveur).</td></tr>
+          <tr><td><code>HTTP 413</code></td><td>Corps trop volumineux pour votre serveur.</td><td>Augmentez la taille maximale acceptée (une facture avec beaucoup de lignes peut dépasser 100 Ko).</td></tr>
+          <tr><td><code>HTTP 5xx</code></td><td>Erreur dans votre traitement.</td><td>Consultez vos journaux ; répondez 200 avant les traitements longs.</td></tr>
+          <tr><td>Délai dépassé (10 s)</td><td>Votre serveur répond trop lentement.</td><td>Répondez immédiatement et traitez en arrière-plan.</td></tr>
+          <tr><td>Cette adresse pointe vers un réseau privé</td><td>L'URL résout vers une adresse interne (10.x, 192.168.x, localhost…).</td><td>Utilisez une adresse publique ou un tunnel HTTPS.</td></tr>
+          <tr><td>Hôte introuvable</td><td>Nom de domaine inconnu (DNS).</td><td>Vérifiez l'orthographe et la publication DNS.</td></tr>
+          <tr><td>OAuth2 : …</td><td>Le serveur de jetons refuse ou ne renvoie pas d'<code>access_token</code>.</td><td>Vérifiez l'URL du jeton, le client_id, le client_secret, le scope et le mode d'envoi des identifiants (Basic ou corps).</td></tr>
+        </tbody>
+      </table>
+    </section>
+
+    <section id="securite">
+      <h2>Bonnes pratiques</h2>
+      <ul>
+        <li>Utilisez <b>HTTPS</b> : les factures contiennent des données commerciales et vos identifiants.</li>
+        <li>Vérifiez <b>toujours</b> la signature et le timestamp, même avec une autre authentification.</li>
+        <li>Conservez le secret et les identifiants hors du code source (variables d'environnement, coffre-fort de secrets) et <b>régénérez</b> le secret si vous pensez qu'il a fuité.</li>
+        <li>Traitez chaque facture de façon <b>idempotente</b> (clé <code>invoice.id</code>).</li>
+        <li>Ignorez les événements et champs inconnus : de nouveaux champs pourront être ajoutés sans préavis ; les champs existants ne changeront pas de sens.</li>
+      </ul>
+    </section>
+  </main>
+</div>
+
+<script src="/static/js/common.js"></script>
+<script src="/static/js/docs.js"></script>
+</body>
+</html>

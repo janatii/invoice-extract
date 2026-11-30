@@ -37,6 +37,12 @@ _COLUMNS = {
     "model_data_json": "{JSON}", "sources_json": "{JSON}", "validation_json": "{JSON}",
     "document_json": "{JSON}", "confidence": "{REAL}", "vendor_tax_id": "TEXT",
     "reviewed_at": "TEXT", "reviewed_by": "TEXT",
+    # Opaque tenant tag set by the calling front end (X-Owner header). NULL = no tenant (on-premise
+    # installs used without accounts). Rows of one owner never see another owner's rows.
+    "owner": "TEXT",
+    # auto | always | never, chosen by the caller at upload (app/webhooks.py); NULL = the setting
+    "review_policy": "TEXT",
+    "webhook_sent_at": "TEXT", "webhook_error": "TEXT",
 }
 
 _SCHEMA = """
@@ -85,6 +91,7 @@ CREATE INDEX IF NOT EXISTS idx_invoices_status ON invoices(status);
 CREATE INDEX IF NOT EXISTS idx_invoices_sha256 ON invoices(sha256);
 CREATE INDEX IF NOT EXISTS idx_invoices_number ON invoices(invoice_number);
 CREATE INDEX IF NOT EXISTS idx_corrections_invoice ON corrections(invoice_id);
+CREATE INDEX IF NOT EXISTS idx_invoices_owner ON invoices(owner);
 """
 
 
@@ -223,20 +230,27 @@ def row_to_dict(r: dict, full: bool = True) -> dict:
 # ---------------------------------------------------------------- invoices
 
 def insert_invoice(filename: str, image_path: str, mime_type: str, *, sha256: str | None = None,
-                   page_count: int | None = None, meta: dict | None = None) -> int:
+                   page_count: int | None = None, meta: dict | None = None, owner: str | None = None,
+                   review_policy: str | None = None) -> int:
     ts = now()
     with conn() as c:
         r = c.one(
             "INSERT INTO invoices (created_at, updated_at, filename, image_path, mime_type, status, "
-            "sha256, page_count, doc_meta_json, job_id) VALUES (?, ?, ?, ?, ?, 'queued', ?, ?, ?, ?) RETURNING id",
-            (ts, ts, filename, image_path, mime_type, sha256, page_count, _j(meta), uuid.uuid4().hex),
+            "sha256, page_count, doc_meta_json, job_id, owner, review_policy) "
+            "VALUES (?, ?, ?, ?, ?, 'queued', ?, ?, ?, ?, ?, ?) RETURNING id",
+            (ts, ts, filename, image_path, mime_type, sha256, page_count, _j(meta), uuid.uuid4().hex, owner,
+             review_policy),
         )
         return int(r["id"])
 
 
-def find_by_sha256(sha256: str) -> dict | None:
+# Same tenant as a given value / as another row. COALESCE keeps NULL owners together on both engines.
+_SAME_OWNER = "COALESCE(owner, '') = COALESCE(?, '')"
+
+
+def find_by_sha256(sha256: str, owner: str | None = None) -> dict | None:
     with conn() as c:
-        r = c.one("SELECT * FROM invoices WHERE sha256 = ? ORDER BY id LIMIT 1", (sha256,))
+        r = c.one(f"SELECT * FROM invoices WHERE sha256 = ? AND {_SAME_OWNER} ORDER BY id LIMIT 1", (sha256, owner))
     return row_to_dict(r, full=False) if r else None
 
 
@@ -294,6 +308,12 @@ def save_result(invoice_id: int, *, status: str, data: dict, sources: dict, vali
              validation.get("confidence"), s["vendor_name"], s["vendor_tax_id"], s["invoice_number"],
              s["invoice_date"], s["total"], s["currency"], invoice_id),
         )
+
+
+def set_webhook_result(invoice_id: int, error: str | None) -> None:
+    """Outcome of the last invoice.validated delivery (error None = delivered)."""
+    with conn() as c:
+        c.execute("UPDATE invoices SET webhook_sent_at=?, webhook_error=? WHERE id=?", (now(), error, invoice_id))
 
 
 def save_document(invoice_id: int, document: dict) -> None:
@@ -375,7 +395,9 @@ def find_duplicates(invoice_number: str, vendor_tax_id: str | None, vendor_name:
         return []
     with conn() as c:
         rows = c.all("SELECT id, vendor_tax_id, vendor_name FROM invoices WHERE invoice_number = ? AND id <> ? "
-                     "AND status <> 'error'", (invoice_number, exclude_id))
+                     "AND status <> 'error' AND COALESCE(owner, '') = "
+                     "COALESCE((SELECT owner FROM invoices WHERE id = ?), '')",
+                     (invoice_number, exclude_id, exclude_id))
     norm = lambda s: "".join(ch for ch in (s or "").upper() if ch.isalnum())  # noqa: E731
     out = []
     for r in rows:
@@ -387,9 +409,12 @@ def find_duplicates(invoice_number: str, vendor_tax_id: str | None, vendor_name:
     return out
 
 
-def status_counts() -> dict:
+def status_counts(owner: str | None = None) -> dict:
+    """Invoices per status; with an owner, only that owner's rows."""
+    where, args = ("", ()) if owner is None else (f" WHERE {_SAME_OWNER}", (owner,))
     with conn() as c:
-        return {r["status"]: int(r["n"]) for r in c.all("SELECT status, COUNT(*) AS n FROM invoices GROUP BY status")}
+        return {r["status"]: int(r["n"]) for r in
+                c.all(f"SELECT status, COUNT(*) AS n FROM invoices{where} GROUP BY status", args)}
 
 
 def get_invoice(invoice_id: int) -> dict | None:
@@ -399,9 +424,12 @@ def get_invoice(invoice_id: int) -> dict | None:
 
 
 def list_invoices(q: str | None = None, limit: int = 200, offset: int = 0,
-                  ids: list[int] | None = None, status: str | None = None) -> list[dict]:
+                  ids: list[int] | None = None, status: str | None = None, owner: str | None = None) -> list[dict]:
     sql = "SELECT * FROM invoices"
     where, args = [], []
+    if owner is not None:
+        where.append(_SAME_OWNER)
+        args.append(owner)
     if ids:
         where.append(f"id IN ({','.join('?' * len(ids))})")
         args += ids

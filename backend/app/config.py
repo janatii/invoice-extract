@@ -7,7 +7,7 @@ from . import db
 
 load_dotenv()
 
-SECRET_KEYS = {"anthropic_api_key", "openai_api_key"}
+SECRET_KEYS = {"anthropic_api_key", "openai_api_key", "webhook_secret"}
 # Infrastructure settings: environment only, not editable from the UI.
 ENV_ONLY = {"kafka_bootstrap_servers", "kafka_topic", "kafka_group"}
 EMBEDDED_WORKERS = os.getenv("EMBEDDED_WORKERS", "true").lower() in ("1", "true", "yes")
@@ -46,6 +46,11 @@ FIELDS = {
     "request_timeout":        ("REQUEST_TIMEOUT", "300"),
     # Stage 5: verification
     "review_threshold":       ("REVIEW_THRESHOLD", "0.6"),   # mandatory field confidence below this -> review
+    # Default review policy when the caller sends no X-Review-Policy: auto | always | never (app/webhooks.py)
+    "review_policy":          ("REVIEW_POLICY", "auto"),
+    # invoice.validated events (app/webhooks.py): POSTed here, signed with the secret
+    "webhook_url":            ("WEBHOOK_URL", ""),
+    "webhook_secret":         ("WEBHOOK_SECRET", ""),
 }
 
 

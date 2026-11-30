@@ -1,11 +1,16 @@
-# Invoice Extract in Docker (built on the target host, e.g. rpi5):
+# Facturo / Invoice Extract in Docker (built on the target host, e.g. rpi5):
 #   git clone <repo> && cd invoice-extract
-#   cp .env.example .env        # then edit: model/OCR URLs must be LAN addresses, set POSTGRES_PASSWORD
-#   docker compose up -d --build
-# UI on http://<host>:8010, Prometheus metrics on /metrics.
+#   cp .env.example .env        # then edit: POSTGRES_PASSWORD, BACKEND_API_KEY, model/OCR LAN URLs
+#   docker compose up -d --build --remove-orphans
+# Site + app on http://<host>:8010 (the `web` service). The engine has no host port.
 #
-# Services: app (API + UI + embedded workers), PostgreSQL and Kafka. The models (Qwen3-VL,
-# PaddleOCR-VL) and the OCR service run on the GPU PC.
+# Two projects, two images, deployable separately:
+#   backend/  extraction engine: API, Kafka workers, PostgreSQL tables `invoices`, `corrections`, `settings`.
+#             Knows nothing about users or plans; tags rows with an opaque owner sent by its caller.
+#   web/      public site, accounts (plans + invoice counter, tables `accounts_*`) and the app UI.
+#             Calls the engine over HTTP with BACKEND_API_KEY.
+# Engine only (on-premise API, no web front end):  docker compose up -d backend
+# The models (Qwen3-VL, PaddleOCR-VL) and the OCR service run on the GPU PC.
 # Uploaded originals live in ./data/uploads; the database in the `pgdata` volume, the queue in `kafka-data`.
 services:
   postgres:
@@ -54,31 +59,57 @@ services:
       retries: 12
       start_period: 20s
 
-  app:
-    build: .
-    image: invoice-extract:latest
-    container_name: invoice-extract
+  backend:
+    build: ./backend
+    image: invoice-extract-backend:latest
+    container_name: invoice-extract-backend
     restart: unless-stopped
     env_file: .env
     environment:
       DATA_DIR: /data
       DATABASE_URL: postgresql://invoice:${POSTGRES_PASSWORD}@postgres:5432/invoices
       KAFKA_BOOTSTRAP_SERVERS: kafka:9092
+      BACKEND_API_KEY: ${BACKEND_API_KEY:?set BACKEND_API_KEY in .env (any long random string)}
+      # invoice.validated events go to `web`, which relays them to each account's webhook.
+      # (A value saved in Admin > Moteur overrides these.)
+      WEBHOOK_URL: http://web:8000/internal/engine-events
+      WEBHOOK_SECRET: ${BACKEND_API_KEY}
     depends_on:
       postgres:
         condition: service_healthy
       kafka:
         condition: service_healthy
-    ports:
-      - "8010:8010"
+    # No host port: only `web` (and workers) reach it on the compose network. To call the API from
+    # other machines (on-premise integrations), publish it, e.g.:
+    # ports:
+    #   - "8011:8010"
     volumes:
       - ./data:/data
+
+  web:
+    build: ./web
+    image: invoice-extract-web:latest
+    container_name: invoice-extract-web
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      BACKEND_URL: http://backend:8010
+      BACKEND_API_KEY: ${BACKEND_API_KEY:?set BACKEND_API_KEY in .env (any long random string)}
+      # Accounts live in the same PostgreSQL database, in their own `accounts_*` tables.
+      WEB_DATABASE_URL: postgresql://invoice:${POSTGRES_PASSWORD}@postgres:5432/invoices
+    depends_on:
+      postgres:
+        condition: service_healthy
+      backend:
+        condition: service_healthy
+    ports:
+      - "8010:8000"
 
   # Optional standalone workers (set EMBEDDED_WORKERS=false in .env first):
   #   docker compose --profile workers up -d --scale worker=2
   worker:
     profiles: [workers]
-    image: invoice-extract:latest
+    image: invoice-extract-backend:latest
     depends_on:
       postgres:
         condition: service_healthy
@@ -91,6 +122,7 @@ services:
       DATA_DIR: /data
       DATABASE_URL: postgresql://invoice:${POSTGRES_PASSWORD}@postgres:5432/invoices
       KAFKA_BOOTSTRAP_SERVERS: kafka:9092
+      BACKEND_API_KEY: ${BACKEND_API_KEY:-}
       WORKER_METRICS_PORT: "9100"
     volumes:
       - ./data:/data

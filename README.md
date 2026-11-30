@@ -1,4 +1,45 @@
-# Invoice Extract
+# Invoice Extract (Facturo)
+
+Two projects in one repository, each with its own Docker image, built together by `compose.yaml`:
+
+| Project | What it is | Deploy alone? |
+|---|---|---|
+| `backend/` | The extraction engine described below: FastAPI API, Kafka workers, stages 1-5, review data. No users, plans or web pages. | Yes: on-premise API (`docker compose up -d backend`) |
+| `web/` | Facturo: public site (FR), sign-up/login, accounts with a plan and an invoice counter, and the app UI (upload, review, history, account, admin). Calls the engine over HTTP. | Needs an engine at `BACKEND_URL` |
+
+**How they talk:** `web` forwards the browser's `/api/*` calls to the engine with `X-API-Key: $BACKEND_API_KEY`
+and `X-Owner: user-<id>`. The engine tags uploads with that owner and only shows each owner its own rows
+(lists, counts, duplicate checks, single-invoice calls). Without `X-Owner` a call sees everything (admin
+tools, or an on-premise install used without accounts). Engine-wide endpoints (settings, queue,
+corrections) are only forwarded for admin accounts.
+
+**Plans and counter** (`web/webapp/plans.py`): `free` = 10 invoices for the account's life; `essentiel` 300 and
+`pro` 1 500 per calendar month; `entreprise` and `onprem` unlimited. An upload first reserves its files from
+the allowance (atomic), then gives back every file the engine refused, flagged as duplicate, or couldn't
+queue. Re-extracting is free. Users ask for another plan from the Compte tab; an admin applies it in
+Admin > Comptes (no online payment). The first account created is admin; `ADMIN_EMAILS` adds more.
+
+**Validation and webhooks.** Each upload carries a review policy (`X-Review-Policy`): `always` = every
+invoice waits in the review queue until approved, `never` = validated at once without verification
+(issues stay visible), `auto` = the checks decide (engine default, setting `review_policy`). Accounts pick
+`always`/`never` with the *Vérification avant validation* switch (Compte tab, on by default). When an
+invoice becomes `validated` (auto, a save under `never`/`auto`, or Approve) the engine POSTs an
+`invoice.validated` event, HMAC-signed (`X-Signature`), to its `webhook_url` setting. In compose that is
+`web`'s `/internal/engine-events`, which checks the signature and relays the event to the owning account's
+webhook URL (Compte tab), re-signed with that account's secret: `X-Facturo-Timestamp: <unix s>` and `X-Facturo-Signature: sha256=<HMAC-SHA256 of "<timestamp>.<body>">` (receivers reject old timestamps to stop replays). On top of the signature each account can add receiver authentication in Compte > Webhook et authentification: Bearer token, HTTP Basic, a custom header, or OAuth2 client credentials (token fetched from the account's token URL, cached until it expires, dropped on a 401/403). Secrets are masked in the UI, and token URLs pass the same public-address check as webhook URLs. Deliveries are rows in `accounts_webhook_deliveries` sent by a background loop, so retries survive a restart: a 2xx answer (204 included) = sent; an error or a timeout (10 s) is retried after 10 s, 1 min, 2 min, 5 min and 10 min, then marked `error`. The History tab shows each invoice's webhook status with an *Envoyer* button (enabled on errors and on validated invoices never sent, greyed out once sent) that resends today's data once. Account webhook URLs must resolve to public addresses
+(`ALLOW_PRIVATE_WEBHOOKS=true` for on-premise). An engine-only install can point `webhook_url` straight at
+its own system.
+
+**Developer docs** for customers wiring their ERP: `/docs` (signed-in accounts; French `web/static/docs.html` at `/docs/fr`, English `docs.en.html` at `/docs/en`, `/docs` remembers the reader's FR/EN choice in a `docs_lang` cookie; the rest of the app stays French): events, headers, full payload reference, signature verification in Python/PHP/Node.js/C#, authentication options, retries, idempotency, a CGNC purchase-entry mapping, testing and troubleshooting. Linked from the app's top bar and the webhook tab.
+
+**Web settings** (`.env`): `MARKETING`, `SIGNUP_ENABLED`, `DEFAULT_PLAN`, `ADMIN_EMAILS`, `COOKIE_SECURE`.
+On-premise with the UI: `MARKETING=false SIGNUP_ENABLED=false DEFAULT_PLAN=onprem` (the first account is
+admin and creates the others). From a shell: `python add_user.py <admin|user> <email> <password|-> [--plan onprem]`
+(in `web/`, or `docker compose exec web python add_user.py admin admin@exemple.ma -`; an existing e-mail gets
+its role and password reset). Accounts live in `accounts_*` tables (same PostgreSQL in compose, SQLite in
+`web/data` locally); the engine never reads them.
+
+The rest of this file describes the engine (`backend/`).
 
 Invoices (PDF or photo) → validated, evidence-backed JSON. Built for **Moroccan invoices from Moroccan
 and French suppliers** (French, sometimes Arabic/English labels, DH/MAD or EUR); other countries work
@@ -29,7 +70,7 @@ to `ice` when loaded. The review UI uses the French labels (Raison sociale, Tota
 
 | Piece | Host | Start |
 |---|---|---|
-| App (API, UI, embedded workers) + PostgreSQL + Kafka | rpi5, Docker (one compose stack) | `docker compose up -d --build` |
+| Web (site, accounts, UI) + engine (API, embedded workers) + PostgreSQL + Kafka | rpi5, Docker (one compose stack) | `docker compose up -d --build --remove-orphans` |
 | Qwen3-VL-8B (stage 4) | PC, llama-server `:8083` (GGUF + mmproj, LAN, needs the API key) | GPU monitor → **Invoice** tab |
 | PaddleOCR-VL 1.6 (stage 3 recognition) | PC, llama-server `:8082` (local only) | GPU monitor → Invoice tab (or `.\start-paddleocr-vl.ps1`) |
 | OCR service (stage 3 layout + orchestration) | PC `:8091` (LAN) | GPU monitor → Invoice tab (or `.\start-ocr-service.ps1 -BindHost 0.0.0.0`) |
@@ -49,13 +90,16 @@ vLLM/Transformers; the app only speaks the OpenAI-compatible API, so either work
 
 **rpi5 (Docker):**
 ```bash
-git pull && cp -n .env.example .env   # set POSTGRES_PASSWORD, OPENAI_API_KEY (llama-server key), URLs
-docker compose up -d --build
+git pull && cp -n .env.example .env   # set POSTGRES_PASSWORD, BACKEND_API_KEY, OPENAI_API_KEY (llama-server key), URLs
+docker compose up -d --build --remove-orphans   # --remove-orphans drops the old single `app` container
 # one-off, to bring over the old SQLite history (copy the PC's data/ folder next to compose.yaml first):
-docker compose run --rm app python -m app.migrate_sqlite /data/invoices.db
+docker compose run --rm backend python -m app.migrate_sqlite /data/invoices.db
 ```
-UI on `http://<rpi5>:8010`; point the NPM proxy host at it. Settings saved in the UI override `.env`
-(a migrated database brings the PC's saved settings along: check the model and OCR URLs in Settings).
+Site + app on `http://<rpi5>:8010` (the `web` service; the engine has no host port), so the NPM proxy host
+keeps working. The web app has its own logins now: the NPM basic-auth access list can be removed, and
+`COOKIE_SECURE=true` belongs in `.env` behind HTTPS. Engine settings saved in Admin > Moteur override
+`.env`. Invoices from before the split have no owner: they are visible to no account (only to engine
+calls without `X-Owner`); assign them with `UPDATE invoices SET owner='user-1' WHERE owner IS NULL;`.
 
 **PC (stage 3 OCR, once):**
 ```powershell
@@ -65,7 +109,8 @@ python -m venv ocr_service\.venv; ocr_service\.venv\Scripts\pip install -r ocr_s
 ```
 Allow ports 8080/8091 from the rpi5 in the Windows firewall.
 
-**Local development (PC, SQLite):** `.\run.ps1` (app on :8010, data in `data/`).
+**Local development (PC, SQLite):** `.\backend\run.ps1` (engine on :8010, data in `data/`), then
+`.\web\run.ps1` (site + app on http://127.0.0.1:8000, accounts in `web\data\accounts.db`).
 
 ## Stages in detail
 
@@ -149,8 +194,13 @@ corrected value, reviewer from the proxy's basic-auth user): `GET /api/correctio
 
 ## API
 
+Engine API (`backend/`). With `BACKEND_API_KEY` set every `/api` call needs `X-API-Key` (or
+`Authorization: Bearer`); `X-Owner` scopes a call to one tenant.
+
 | Method | Path | |
 |---|---|---|
+| GET | `/health` | liveness (no key needed) |
+| GET | `/api/counts` | invoices per status (the caller's tenant) |
 | POST | `/api/extract[?allow_duplicates=true]` | multipart `files` → per file: queued record, or `rejected`/`duplicate` |
 | GET | `/api/invoices?q=&status=needs_review` / `?ids=1,2` | list/search/poll |
 | GET | `/api/invoices/{id}` | `data`, `sources` (original/normalized/evidence), `validation`, `document`, `pages` |
@@ -167,9 +217,10 @@ corrected value, reviewer from the proxy's basic-auth user): `GET /api/correctio
 ## Tests
 
 ```powershell
-.venv\Scripts\pip install -r requirements-dev.txt
-.venv\Scripts\python -m pytest                    # SQLite
-$env:TEST_PG=1; .venv\Scripts\python -m pytest    # throwaway PostgreSQL
+.venv\Scripts\pip install -r backend\requirements-dev.txt -r web\requirements-dev.txt
+cd backend; ..\.venv\Scripts\python -m pytest     # engine, SQLite ($env:TEST_PG=1 for PostgreSQL)
+cd ..\web;  ..\.venv\Scripts\python -m pytest     # accounts, quota, proxy (fake engine), same TEST_PG switch
+cd ..\backend
 $env:OCR_SERVICE_URL="http://127.0.0.1:8091"; .venv\Scripts\python -m pytest tests\test_ocr_live.py
 ```
 Synthetic French invoices (digital, scanned, blurry photo) and a fake model that cites real block ids.
@@ -181,6 +232,9 @@ shipping mapping, skew, misread digits, stamps, and absent fields staying null.
 
 | File | Purpose |
 |---|---|
+| `backend/tests/test_owner.py` | Tenant isolation (X-Owner) and the API key |
+| `web/webapp/` | Facturo: `main.py` (pages, auth, admin, engine proxy + quota), `db.py` (accounts, sessions, counter), `plans.py` |
+| `web/static/` | Site (`index.html`), `inscription.html`, `connexion.html`, app (`app.html`, `js/app.js`), styles |
 | `app/ingest.py` | Stage 1: type, integrity, SHA-256, metadata |
 | `app/documents.py` | Stage 2: page kinds, adaptive render DPI, quality, orientation |
 | `app/layout.py` | Stage 3: native/OCR layout representation, prompt text, evidence lookup |
@@ -203,5 +257,7 @@ shipping mapping, skew, misread digits, stamps, and absent fields staying null.
   (behind `storage.py`, so MinIO can be added if several machines need the files).
 - Delivery is at-least-once; workers commit the Kafka offset after saving, jobs are idempotent.
 - API keys saved in the UI are stored in plain text in the database.
-- The app has no auth of its own: nginx basic auth protects the public URL; anyone on the LAN can
-  reach port 8010 and the PC's model/OCR ports. Kafka and PostgreSQL publish no host ports.
+- Logins, sessions (HttpOnly cookie, scrypt password hashes) and plans live in `web/`. The engine is
+  only reachable on the compose network and checks `BACKEND_API_KEY`; the PC's model/OCR ports are still
+  open to the LAN. Kafka and PostgreSQL publish no host ports.
+- Engine file paths in the table above are relative to `backend/` (`app/...` = `backend/app/...`).

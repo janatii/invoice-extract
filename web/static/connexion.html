@@ -1,0 +1,40 @@
+<!doctype html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Connexion — Facturo</title>
+<link rel="icon" href="/static/favicon.svg" type="image/svg+xml">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=Space+Grotesk:wght@500;600;700&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="/static/css/base.css">
+<link rel="stylesheet" href="/static/css/site.css">
+</head>
+<body>
+<div class="auth">
+  <aside>
+    <a class="brand" href="/"><img src="/static/favicon.svg" width="30" height="30" alt=""><span>Facturo</span></a>
+    <div>
+      <h1>Bon retour.</h1>
+      <p>Retrouvez vos factures extraites, la file de vérification et vos exports.</p>
+    </div>
+  </aside>
+  <main>
+    <div class="top signup-link">Pas encore de compte ? <a href="/inscription"><b>Créer un compte</b></a></div>
+    <div class="box">
+      <h2>Connexion</h2>
+      <form id="auth-form" data-mode="login" novalidate>
+        <label class="field">E-mail<input name="email" type="email" autocomplete="email" required></label>
+        <label class="field">Mot de passe<input name="password" type="password" autocomplete="current-password" required></label>
+        <p id="form-error" class="form-error" role="alert" hidden></p>
+        <button class="btn lg" type="submit">Se connecter</button>
+        <p class="fine signup-link">10 factures offertes à l'inscription, sans carte bancaire.</p>
+      </form>
+    </div>
+  </main>
+</div>
+<script src="/static/js/common.js"></script>
+<script src="/static/js/auth.js"></script>
+</body>
+</html>

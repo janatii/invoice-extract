@@ -10,7 +10,7 @@ ids it read them from; this module resolves those ids to page/box evidence and n
 import logging
 import time
 
-from . import config, db, ingest, layout, metrics, repair, verification
+from . import config, db, ingest, layout, metrics, repair, verification, webhooks
 from .documents import Page, load_pages
 from .providers import PROVIDERS, ExtractionError, Result, image_part, text_part
 from .schema import (DATE_FIELDS, HEADER_PROMPT, HEADER_SCHEMA, ITEM_KEYS, ITEM_NUMBERS, ITEMS_PROMPT,
@@ -289,11 +289,14 @@ def process_invoice(invoice_id: int, job_id: str | None = None) -> dict | None:
                   on_document=lambda d: db.save_document(invoice_id, d))
         if job_id and db.job_id(invoice_id) != job_id:
             raise Stopped()
-        db.save_result(invoice_id, status=out["validation"]["status"], data=out["data"], sources=out["sources"],
+        status = webhooks.apply_policy(out["validation"]["status"], inv.get("review_policy"))
+        db.save_result(invoice_id, status=status, data=out["data"], sources=out["sources"],
                        validation=out["validation"], document=out["document"], pages=out["pages"],
                        provider=provider, model=out["model"], duration_ms=elapsed(), raw_output=out["raw"],
                        input_tokens=out["input_tokens"], output_tokens=out["output_tokens"])
-        metrics.job_done(out["validation"]["status"], t0)
+        metrics.job_done(status, t0)
+        if status == "validated":
+            webhooks.invoice_validated(invoice_id)
     except Stopped:
         log.info("invoice %s: superseded while running", invoice_id)
         return None

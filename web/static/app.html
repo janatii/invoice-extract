@@ -1,0 +1,411 @@
+<!doctype html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#FFFFFF">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<title>Facturo</title>
+<link rel="icon" href="/static/favicon.svg" type="image/svg+xml">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=Space+Grotesk:wght@500;600;700&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="/static/css/base.css">
+<link rel="stylesheet" href="/static/css/app.css">
+</head>
+<body>
+<header class="topbar">
+  <a class="brand" href="/app"><img src="/static/favicon.svg" width="28" height="28" alt=""><span>Facturo</span></a>
+  <span id="plan-pill" class="pill"></span>
+  <nav class="tabs" aria-label="Sections">
+    <button data-tab="extract" class="active">Extraire</button>
+    <button data-tab="history" data-filter="needs_review">À vérifier <span id="review-count" class="count" hidden></span></button>
+    <button data-tab="history" data-filter="">Historique</button>
+    <button data-tab="account">Compte</button>
+    <button data-tab="admin" id="admin-tab" hidden>Admin</button>
+  </nav>
+  <div class="top-right">
+    <span id="usage-mini" class="usage-mini"></span>
+    <a class="btn plain" href="/docs" target="_blank" rel="noopener">Docs développeur</a>
+    <button id="logout" class="btn plain" type="button">Déconnexion</button>
+  </div>
+</header>
+
+<main class="app-main">
+  <!-- Extract -->
+  <section id="tab-extract" class="tab active">
+    <div class="page-head">
+      <h1 id="hello">Extraire des factures</h1>
+      <p class="muted" id="hello-sub">Déposez vos factures : Facturo lit, extrait et vérifie chaque champ.</p>
+    </div>
+
+    <section id="quota" class="panel quota" aria-label="Quota de factures" hidden>
+      <div class="quota-row">
+        <span id="quota-label">Factures utilisées</span>
+        <span class="quota-num"><b id="quota-used">0</b><span id="quota-total"> / 10</span></span>
+      </div>
+      <div class="bar" role="progressbar" aria-valuemin="0" id="quota-bar" aria-label="Factures utilisées"><div id="quota-fill"></div></div>
+      <p class="small muted" id="quota-hint"></p>
+    </section>
+
+    <div id="upload-zone">
+      <label id="drop" class="drop">
+        <input id="file" type="file" accept="image/*,application/pdf,.pdf" multiple hidden>
+        <svg width="40" height="40" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 16V4M7 9l5-5 5 5"/><path d="M4 16v4h16v-4"/></svg>
+        <strong>Glissez vos factures ici</strong>
+        <span class="hint-desktop">ou cliquez pour choisir : PDF ou images (JPG, PNG, WebP, TIFF), plusieurs à la fois</span>
+        <span class="hint-touch">Touchez pour choisir des PDF ou des images</span>
+      </label>
+      <label class="btn lg camera-btn" for="camera">Prendre une photo</label>
+      <input id="camera" type="file" accept="image/*" capture="environment" hidden>
+    </div>
+
+    <section id="limit" class="limit" hidden>
+      <div>
+        <h2 id="limit-title">Vous avez utilisé vos 10 factures d'essai.</h2>
+        <p>Vos extractions restent consultables, modifiables et exportables. Choisissez une formule pour continuer à importer.</p>
+      </div>
+      <div class="limit-actions">
+        <button class="btn saffron" type="button" data-goto="account">Choisir une formule</button>
+      </div>
+    </section>
+
+    <div id="queue"></div>
+  </section>
+
+  <!-- History / review queue -->
+  <section id="tab-history" class="tab">
+    <div class="page-head"><h1 id="history-title">Historique</h1></div>
+    <div class="toolbar">
+      <input id="search" type="search" placeholder="Rechercher un fournisseur, un numéro, un texte…" aria-label="Rechercher">
+      <select id="status-filter" aria-label="Statut">
+        <option value="">Toutes</option>
+        <option value="needs_review">À vérifier</option>
+        <option value="validated">Validées</option>
+        <option value="queued,processing">En cours</option>
+        <option value="error">Erreurs</option>
+      </select>
+      <button id="export-all" class="btn ghost" type="button">Exporter JSON</button>
+    </div>
+    <div class="panel table-panel">
+      <table id="history">
+        <thead><tr><th>#</th><th>Fichier</th><th>Fournisseur</th><th>N°</th><th>Date</th><th class="num">Total</th><th class="num">Conf.</th><th>Statut</th><th>Webhook</th></tr></thead>
+        <tbody></tbody>
+      </table>
+    </div>
+    <p id="history-empty" class="empty" hidden>Aucune facture ici pour l'instant.</p>
+  </section>
+
+  <!-- Account -->
+  <section id="tab-account" class="tab">
+    <div class="page-head"><h1>Mon compte</h1></div>
+    <div class="subnav" role="tablist" aria-label="Sections du compte">
+      <button class="active" data-acct="profile" type="button" role="tab">Profil et formule</button>
+      <button data-acct="webhook" type="button" role="tab">Webhook et authentification</button>
+    </div>
+
+    <!-- Profil et formule -->
+    <div id="acct-profile" class="acct-pane active">
+      <div class="account-grid">
+        <section class="panel pad">
+          <h2>Profil</h2>
+          <dl id="profile" class="dl"></dl>
+        </section>
+        <section class="panel pad">
+          <h2>Formule actuelle</h2>
+          <div id="current-plan"></div>
+        </section>
+      </div>
+      <h2 class="section-title">Vérification avant validation</h2>
+      <section class="panel pad">
+        <label class="switch-row">
+          <input type="checkbox" id="set-review" role="switch">
+          <span><b>Valider moi-même chaque facture</b><br>
+            <span class="small muted" id="set-review-help"></span></span>
+        </label>
+      </section>
+      <h2 class="section-title">Formules</h2>
+      <div id="plan-cards" class="plan-cards"></div>
+      <p class="small muted">Le changement de formule est appliqué par notre équipe après votre demande. Pour l'installation on-premise, nous vous contactons pour un devis.</p>
+    </div>
+
+    <!-- Webhook et authentification -->
+    <div id="acct-webhook" class="acct-pane">
+      <div class="hook-grid">
+        <section class="panel pad">
+          <h2 class="row" style="justify-content:space-between">Adresse de réception <a class="small" href="/docs" target="_blank" rel="noopener" style="font-weight:600">Documentation développeur →</a></h2>
+          <p class="small muted" style="margin:0 0 12px">Chaque facture validée est envoyée en JSON (POST) à cette adresse, dès sa validation. En cas d'erreur ou de délai dépassé, nous réessayons après 10 s, 1 min, 2 min, 5 min et 10 min.</p>
+          <form id="webhook-form" class="webhook-form">
+            <label class="field">URL<input name="webhook_url" type="url" placeholder="https://votre-erp.ma/webhooks/facturo" autocomplete="off"></label>
+            <div class="row"><button class="btn" type="submit">Enregistrer</button><button class="btn ghost" type="button" id="webhook-test">Envoyer un test</button></div>
+          </form>
+          <p class="small" id="webhook-last" style="margin:12px 0 0"></p>
+        </section>
+
+        <section class="panel pad">
+          <h2>Authentification</h2>
+          <p class="small muted" style="margin:0 0 12px">Ajoutée à chaque appel, en plus de la signature. Choisissez ce que votre serveur attend.</p>
+          <form id="auth-form" class="auth-form">
+            <fieldset class="auth-types">
+              <legend class="sr-only">Type d'authentification</legend>
+              <label><input type="radio" name="type" value="none" checked><span><b>Signature seule</b><small>Vous vérifiez la signature HMAC</small></span></label>
+              <label><input type="radio" name="type" value="bearer"><span><b>Jeton Bearer</b><small>Authorization: Bearer …</small></span></label>
+              <label><input type="radio" name="type" value="basic"><span><b>HTTP Basic</b><small>Utilisateur et mot de passe</small></span></label>
+              <label><input type="radio" name="type" value="header"><span><b>En-tête personnalisé</b><small>Ex. X-Api-Key: …</small></span></label>
+              <label><input type="radio" name="type" value="oauth2"><span><b>OAuth2</b><small>Client credentials</small></span></label>
+            </fieldset>
+            <div class="auth-fields" data-auth="bearer">
+              <label class="field">Jeton<input name="token" type="password" autocomplete="off" spellcheck="false"></label>
+            </div>
+            <div class="auth-fields" data-auth="basic">
+              <div class="two-col">
+                <label class="field">Utilisateur<input name="username" autocomplete="off"></label>
+                <label class="field">Mot de passe<input name="password" type="password" autocomplete="new-password"></label>
+              </div>
+            </div>
+            <div class="auth-fields" data-auth="header">
+              <div class="two-col">
+                <label class="field">Nom de l'en-tête<input name="header_name" placeholder="X-Api-Key" autocomplete="off" spellcheck="false"></label>
+                <label class="field">Valeur<input name="header_value" type="password" autocomplete="off" spellcheck="false"></label>
+              </div>
+            </div>
+            <div class="auth-fields" data-auth="oauth2">
+              <label class="field">URL du jeton (token endpoint)<input name="token_url" type="url" placeholder="https://login.votre-erp.ma/oauth2/token" autocomplete="off"></label>
+              <div class="two-col">
+                <label class="field">client_id<input name="client_id" autocomplete="off" spellcheck="false"></label>
+                <label class="field">client_secret<input name="client_secret" type="password" autocomplete="off" spellcheck="false"></label>
+              </div>
+              <div class="two-col">
+                <label class="field"><span>Scope <small>(facultatif)</small></span><input name="scope" autocomplete="off" spellcheck="false"></label>
+                <label class="field">Envoi des identifiants
+                  <select name="client_auth"><option value="basic">En-tête Basic (recommandé)</option><option value="body">Dans le corps du formulaire</option></select>
+                </label>
+              </div>
+              <p class="small muted" style="margin:0">Nous demandons un jeton (grant_type=client_credentials), le gardons jusqu'à son expiration et l'envoyons en <code>Authorization: Bearer</code>.</p>
+            </div>
+            <p class="small muted" style="margin:0">Les valeurs secrètes enregistrées restent masquées ; laissez <code>••••••••</code> pour les conserver.</p>
+            <div class="row"><button class="btn" type="submit">Enregistrer l'authentification</button></div>
+          </form>
+        </section>
+
+        <section class="panel pad hook-wide" id="signature-panel">
+          <h2>Signature</h2>
+          <p class="small muted" style="margin:0 0 12px">Toujours active. Elle prouve que l'appel vient de Facturo et que le contenu n'a pas été modifié.</p>
+          <div id="signature-off" class="small muted">Enregistrez une URL pour obtenir votre secret de signature.</div>
+          <div id="signature-on" hidden>
+            <div class="secret-row">
+              <span class="small muted">Secret</span>
+              <code id="webhook-secret">••••••••</code>
+              <button class="btn plain" type="button" id="secret-show">Afficher</button>
+              <button class="btn plain" type="button" id="secret-copy">Copier</button>
+              <button class="btn plain" type="button" id="secret-rotate">Régénérer</button>
+            </div>
+            <ol class="small steps-list">
+              <li>Lisez <code>X-Facturo-Timestamp</code> et refusez l'appel s'il date de plus de 5 minutes.</li>
+              <li>Calculez HMAC-SHA256 de <code>&lt;timestamp&gt;.&lt;corps brut&gt;</code> avec votre secret.</li>
+              <li>Comparez avec <code>X-Facturo-Signature</code> (format <code>sha256=&lt;hex&gt;</code>), en temps constant.</li>
+              <li>Répondez 2xx rapidement ; <code>X-Facturo-Delivery</code> identifie l'envoi (utile pour ignorer un doublon).</li>
+            </ol>
+            <div class="code-tabs">
+              <div class="subtabs" role="tablist">
+                <button type="button" class="active" data-code="python">Python</button>
+                <button type="button" data-code="php">PHP</button>
+                <button type="button" data-code="payload">Exemple de contenu</button>
+              </div>
+<pre data-code="python" class="active">import hashlib, hmac, time
+
+def verifier(headers, corps: bytes, secret: str) -> bool:
+    ts = headers["X-Facturo-Timestamp"]
+    if abs(time.time() - int(ts)) > 300:
+        return False                      # trop ancien : rejoué ?
+    attendu = "sha256=" + hmac.new(secret.encode(), ts.encode() + b"." + corps,
+                                   hashlib.sha256).hexdigest()
+    return hmac.compare_digest(attendu, headers["X-Facturo-Signature"])</pre>
+<pre data-code="php">&lt;?php
+$corps = file_get_contents('php://input');
+$ts    = $_SERVER['HTTP_X_FACTURO_TIMESTAMP'] ?? '';
+$sig   = $_SERVER['HTTP_X_FACTURO_SIGNATURE'] ?? '';
+$attendu = 'sha256=' . hash_hmac('sha256', $ts . '.' . $corps, getenv('FACTURO_SECRET'));
+if (abs(time() - (int)$ts) &gt; 300 || !hash_equals($attendu, $sig)) {
+    http_response_code(401); exit;
+}
+$facture = json_decode($corps, true)['invoice'];
+http_response_code(200);</pre>
+<pre data-code="payload">{"event": "invoice.validated", "sent_at": "2026-11-30T10:00:00+00:00",
+ "invoice": {"id": 42, "filename": "facture.pdf", "status": "validated",
+   "invoice_number": "F-2026-0412", "invoice_date": "2026-11-18",
+   "vendor_name": "Atlas Distribution", "vendor_tax_id": "001523874000062",
+   "total": 5628.0, "currency": "MAD", "confidence": 0.93,
+   "validation": {"status": "validated", "errors": 0, "warnings": 1, "issues": […]},
+   "data": {"vendor": {…}, "customer": {…}, "line_items": […], "taxes": […], …}}}</pre>
+            </div>
+          </div>
+        </section>
+      </div>
+    </div>
+  </section>
+
+  <!-- Admin -->
+  <section id="tab-admin" class="tab">
+    <div class="page-head"><h1>Administration</h1></div>
+    <div class="subnav">
+      <button class="active" data-admin="users" type="button">Comptes</button>
+      <button data-admin="engine" type="button">Moteur d'extraction</button>
+    </div>
+
+    <div id="admin-users" class="admin-pane active">
+      <div class="panel table-panel">
+        <table class="admin-table">
+          <thead><tr><th>Compte</th><th>Société</th><th>Formule</th><th class="num">Utilisées</th><th class="num">Total</th><th>Admin</th><th></th></tr></thead>
+          <tbody id="users-body"></tbody>
+        </table>
+      </div>
+      <form id="new-user" class="panel pad new-user">
+        <h2>Créer un compte</h2>
+        <div class="new-user-grid">
+          <label class="field">E-mail<input name="email" type="email" required></label>
+          <label class="field">Mot de passe<input name="password" type="text" minlength="8" required></label>
+          <label class="field">Formule<select name="plan" id="new-user-plan"></select></label>
+          <label class="check" style="align-self:end;padding-bottom:12px"><input type="checkbox" name="is_admin"><span>Administrateur</span></label>
+        </div>
+        <button class="btn" type="submit">Créer</button>
+      </form>
+    </div>
+
+    <div id="admin-engine" class="admin-pane">
+      <form id="settings">
+        <fieldset>
+          <legend>Modèle d'extraction (étape 4)</legend>
+          <label class="radio"><input type="radio" name="provider" value="openai_compatible"> Local / compatible OpenAI <small>(llama.cpp, vLLM, Ollama, LM Studio)</small></label>
+          <label class="radio"><input type="radio" name="provider" value="anthropic"> Anthropic (Claude)</label>
+        </fieldset>
+        <fieldset data-provider="openai_compatible">
+          <legend>Point d'accès compatible OpenAI</legend>
+          <label>URL de base <input name="openai_base_url" placeholder="http://192.168.100.21:8080/v1"></label>
+          <label>Modèle <input name="openai_model" placeholder="Qwen3-VL-8B-Instruct"></label>
+          <label>Clé API <small>(facultative en local)</small> <input name="openai_api_key" type="password" autocomplete="off"></label>
+          <label>Sortie structurée
+            <select name="openai_response_format">
+              <option value="json_schema">json_schema (décodage contraint : llama.cpp, vLLM, Ollama, LM Studio)</option>
+              <option value="json_object">json_object (mode JSON, schéma dans le prompt)</option>
+              <option value="none">none (schéma dans le prompt uniquement)</option>
+            </select>
+          </label>
+          <label>Jetons de sortie max <input name="openai_max_tokens" type="number" min="512"></label>
+        </fieldset>
+        <fieldset data-provider="anthropic">
+          <legend>Anthropic</legend>
+          <label>Clé API <input name="anthropic_api_key" type="password" autocomplete="off"></label>
+          <label>Modèle <input name="anthropic_model" list="claude-models"></label>
+          <datalist id="claude-models"><option value="claude-opus-5-5"><option value="claude-sonnet-5-5"><option value="claude-haiku-5-5"><option value="claude-fable-5-2"></datalist>
+          <label>Effort
+            <select name="anthropic_effort"><option>low</option><option>medium</option><option>high</option><option>xhigh</option><option>max</option></select>
+          </label>
+          <label>URL de base <small>(vide = api.anthropic.com)</small> <input name="anthropic_base_url"></label>
+        </fieldset>
+        <fieldset>
+          <legend>OCR et mise en page (étape 3)</legend>
+          <p class="small muted" style="margin:0">Les pages PDF numériques sont lues directement. Les scans et photos passent par l'OCR pour que chaque champ soit relié à une zone de la page.</p>
+          <label>Moteur
+            <select name="ocr_backend">
+              <option value="service">Service PaddleOCR-VL (mise en page, tableaux, zones)</option>
+              <option value="vl">Serveur PaddleOCR-VL direct (texte seul, sans zones)</option>
+              <option value="none">Aucun (le modèle lit les images de page)</option>
+            </select>
+          </label>
+          <label>URL du service OCR <input name="ocr_service_url" placeholder="http://192.168.100.21:8091"></label>
+          <label>URL PaddleOCR-VL <small>(moteur « vl »)</small> <input name="ocr_vl_base_url" placeholder="http://192.168.100.21:8082/v1"></label>
+          <label>Modèle PaddleOCR-VL <input name="ocr_vl_model"></label>
+        </fieldset>
+        <fieldset>
+          <legend>Vérification (étape 5)</legend>
+          <label>Seuil de vérification <small>les champs obligatoires sous cette confiance partent en vérification (0-1)</small>
+            <input name="review_threshold" type="number" min="0" max="1" step="0.05"></label>
+          <label>Politique par défaut <small>quand l'appelant n'en précise pas (les comptes web envoient la leur)</small>
+            <select name="review_policy">
+              <option value="auto">auto : seules les factures avec anomalies attendent une validation</option>
+              <option value="always">always : chaque facture attend une validation</option>
+              <option value="never">never : chaque facture est validée sans vérification</option>
+            </select>
+          </label>
+        </fieldset>
+        <fieldset>
+          <legend>Événements « facture validée »</legend>
+          <p class="small muted" style="margin:0">Le moteur envoie chaque facture validée à cette URL. Avec l'interface web, laissez l'adresse du service web (<code>/internal/engine-events</code>) : il relaie vers le webhook de chaque compte.</p>
+          <label>URL <input name="webhook_url" placeholder="http://web:8000/internal/engine-events"></label>
+          <label>Secret de signature (HMAC-SHA256) <input name="webhook_secret" type="password" autocomplete="off"></label>
+        </fieldset>
+        <fieldset>
+          <legend>Général</legend>
+          <label>Extractions en parallèle (workers) <small>commencez par 1 sur un seul GPU</small><input name="workers" type="number" min="1" max="32"></label>
+          <label>Images max par requête au modèle <input name="max_images_per_request" type="number" min="0" max="16"></label>
+          <label>Côté max des images (px) <input name="max_image_side" type="number" min="512"></label>
+          <label>Délai max d'une requête (s) <input name="request_timeout" type="number" min="10"></label>
+        </fieldset>
+        <fieldset>
+          <legend>PDF (étape 2)</legend>
+          <label>Pages numériques envoyées
+            <select name="pdf_digital_mode"><option value="text">texte mis en page seul (plus rapide)</option><option value="text+image">texte + image de la page</option></select>
+          </label>
+          <label>DPI de rendu par défaut <small>les scans gardent leur résolution, 150-300</small><input name="pdf_dpi" type="number" min="72" max="400"></label>
+          <label>Pages max par PDF <input name="pdf_max_pages" type="number" min="1"></label>
+        </fieldset>
+        <fieldset>
+          <legend>File d'attente et stockage</legend>
+          <div id="queue-info" class="small"></div>
+          <div id="model-badge" class="small muted"></div>
+        </fieldset>
+        <div class="row"><button class="btn" type="submit">Enregistrer</button><span id="settings-msg" class="muted"></span></div>
+      </form>
+    </div>
+  </section>
+</main>
+
+<!-- Review dialog: document left, fields right -->
+<dialog id="detail">
+  <div class="detail-head">
+    <h2 id="d-title"></h2>
+    <span id="d-status" class="status"></span>
+    <a id="d-open" class="icon-link" target="_blank" rel="noopener">Original</a>
+    <button class="icon" data-close aria-label="Fermer" type="button"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18"/></svg></button>
+  </div>
+  <div class="pane-switch" role="tablist">
+    <button data-pane="json" class="active" role="tab" type="button">Champs</button>
+    <button data-pane="doc" role="tab" type="button">Document</button>
+  </div>
+  <div class="detail-body">
+    <div class="d-image" id="d-view"></div>
+    <div class="d-json">
+      <div class="subtabs" role="tablist">
+        <button data-sub="fields" class="active" type="button">Champs</button>
+        <button data-sub="json" type="button">JSON</button>
+      </div>
+      <div id="d-meta" class="muted small"></div>
+      <div id="d-error" class="error" hidden></div>
+      <div id="d-sub-fields" class="sub active">
+        <ul id="d-issues" class="issues"></ul>
+        <div id="d-form"></div>
+      </div>
+      <div id="d-sub-json" class="sub">
+        <textarea id="d-editor" spellcheck="false" aria-label="JSON de la facture"></textarea>
+        <details id="d-raw-wrap"><summary>Sortie brute du modèle</summary><pre id="d-raw"></pre></details>
+      </div>
+      <div class="row actions-bar">
+        <button id="d-save" class="btn" type="button">Enregistrer</button>
+        <button id="d-approve" class="btn approve" type="button">Valider</button>
+        <button id="d-copy" class="btn ghost" type="button">Copier</button>
+        <button id="d-download" class="btn ghost" type="button">Télécharger</button>
+        <button id="d-reextract" class="btn ghost" type="button">Ré-extraire</button>
+        <span class="spacer"></span>
+        <button id="d-delete" class="btn danger" type="button">Supprimer</button>
+      </div>
+    </div>
+  </div>
+</dialog>
+
+<div id="toast" role="status"></div>
+<script src="/static/js/common.js"></script>
+<script src="/static/js/app.js"></script>
+</body>
+</html>
