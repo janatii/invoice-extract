@@ -24,8 +24,7 @@ uncertain goes to a human review queue.
 
 | Piece | Host | Start |
 |---|---|---|
-| App (API, UI, embedded workers) + PostgreSQL | rpi5, Docker | `docker compose up -d --build` |
-| Kafka | rpi5 `~/containers/kafka`, `192.168.100.133:9092` | `kafka/compose.yaml` |
+| App (API, UI, embedded workers) + PostgreSQL + Kafka | rpi5, Docker (one compose stack) | `docker compose up -d --build` |
 | Qwen3-VL-8B (stage 4) | PC, llama-server `:8080` (GGUF + mmproj, needs the API key) | GPU monitor / `start-server.ps1` with the Qwen3-VL preset |
 | PaddleOCR-VL 1.6 (stage 3 recognition) | PC, llama-server `:8082` | `.\start-paddleocr-vl.ps1` |
 | OCR service (stage 3 layout + orchestration) | PC `:8091` | `.\start-ocr-service.ps1 -BindHost 0.0.0.0` |
@@ -156,13 +155,14 @@ Synthetic French invoices (digital, scanned, blurry photo) and a fake model that
 | `app/metrics.py` | Prometheus metrics |
 | `app/migrate_sqlite.py` | One-off SQLite → PostgreSQL copy |
 | `app/kafka_queue.py`, `app/worker.py` | Kafka producer and auto-scaling consumer pool |
+| `kafka/compose.yaml` | Old standalone broker; superseded by the `kafka` service in `compose.yaml` |
 | `ocr_service/server.py` | PaddleOCR-VL pipeline as an HTTP service (runs on the GPU PC) |
 
 ## Notes
 
-- Kafka stays the queue (instead of Redis/Celery) and the uploads folder stays the file store
+- Kafka stays the queue (instead of Redis/Celery), inside the compose stack (`kafka:9092`, no host port) and the uploads folder stays the file store
   (behind `storage.py`, so MinIO can be added if several machines need the files).
 - Delivery is at-least-once; workers commit the Kafka offset after saving, jobs are idempotent.
 - API keys saved in the UI are stored in plain text in the database.
 - The app has no auth of its own: nginx basic auth protects the public URL; anyone on the LAN can
-  reach port 8010, Kafka and the PC's model/OCR ports.
+  reach port 8010 and the PC's model/OCR ports. Kafka and PostgreSQL publish no host ports.

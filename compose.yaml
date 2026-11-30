@@ -4,9 +4,9 @@
 #   docker compose up -d --build
 # UI on http://<host>:8010, Prometheus metrics on /metrics.
 #
-# Services: app (API + UI + embedded workers) and PostgreSQL. Kafka runs separately
-# (~/containers/kafka); the models (Qwen3-VL, PaddleOCR-VL) and the OCR service run on the GPU PC.
-# Uploaded originals live in ./data/uploads; the database in the `pgdata` volume.
+# Services: app (API + UI + embedded workers), PostgreSQL and Kafka. The models (Qwen3-VL,
+# PaddleOCR-VL) and the OCR service run on the GPU PC.
+# Uploaded originals live in ./data/uploads; the database in the `pgdata` volume, the queue in `kafka-data`.
 services:
   postgres:
     image: postgres:17-alpine
@@ -24,6 +24,36 @@ services:
       timeout: 5s
       retries: 10
 
+  # Single-node Kafka (KRaft, no ZooKeeper): the job queue. Only reachable inside this compose
+  # network (kafka:9092), so no port is published on the host.
+  kafka:
+    image: apache/kafka:4.0.0
+    container_name: invoice-extract-kafka
+    restart: unless-stopped
+    environment:
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_LISTENERS: PLAINTEXT://:9092,CONTROLLER://:9093
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:9092
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@localhost:9093
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+      KAFKA_LOG_DIRS: /var/lib/kafka/data
+      KAFKA_LOG_RETENTION_HOURS: 168
+      KAFKA_HEAP_OPTS: "-Xms256m -Xmx512m"
+    volumes:
+      - kafka-data:/var/lib/kafka/data
+    healthcheck:
+      test: ["CMD-SHELL", "/opt/kafka/bin/kafka-broker-api-versions.sh --bootstrap-server localhost:9092 > /dev/null 2>&1"]
+      interval: 10s
+      timeout: 15s
+      retries: 12
+      start_period: 20s
+
   app:
     build: .
     image: invoice-extract:latest
@@ -33,8 +63,11 @@ services:
     environment:
       DATA_DIR: /data
       DATABASE_URL: postgresql://invoice:${POSTGRES_PASSWORD}@postgres:5432/invoices
+      KAFKA_BOOTSTRAP_SERVERS: kafka:9092
     depends_on:
       postgres:
+        condition: service_healthy
+      kafka:
         condition: service_healthy
     ports:
       - "8010:8010"
@@ -49,12 +82,15 @@ services:
     depends_on:
       postgres:
         condition: service_healthy
+      kafka:
+        condition: service_healthy
     restart: unless-stopped
     command: ["python", "-m", "app.worker"]
     env_file: .env
     environment:
       DATA_DIR: /data
       DATABASE_URL: postgresql://invoice:${POSTGRES_PASSWORD}@postgres:5432/invoices
+      KAFKA_BOOTSTRAP_SERVERS: kafka:9092
       WORKER_METRICS_PORT: "9100"
     volumes:
       - ./data:/data
@@ -63,3 +99,4 @@ services:
 
 volumes:
   pgdata:
+  kafka-data:
