@@ -1,4 +1,4 @@
-"""Facturo web front end: public site, accounts (plan + invoice counter) and the app UI.
+"""Paperlift web front end: public site, accounts (plan + invoice counter) and the app UI.
 
 Everything about invoices is delegated to the extraction engine (the `backend/` project) over HTTP:
 /api/* calls from a signed-in browser are forwarded with the engine's API key and an `X-Owner`
@@ -44,7 +44,7 @@ async def lifespan(_app: FastAPI):
     await client.aclose()
 
 
-app = FastAPI(title="Facturo web", lifespan=lifespan, docs_url=None, redoc_url=None)
+app = FastAPI(title="Paperlift web", lifespan=lifespan, docs_url=None, redoc_url=None)
 
 
 @app.middleware("http")

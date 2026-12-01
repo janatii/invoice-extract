@@ -1,11 +1,11 @@
-# Invoice Extract (Facturo)
+# Invoice Extract (Paperlift)
 
 Two projects in one repository, each with its own Docker image, built together by `compose.yaml`:
 
 | Project | What it is | Deploy alone? |
 |---|---|---|
 | `backend/` | The extraction engine described below: FastAPI API, Kafka workers, stages 1-5, review data. No users, plans or web pages. | Yes: on-premise API (`docker compose up -d backend`) |
-| `web/` | Facturo: public site (FR), sign-up/login, accounts with a plan and an invoice counter, and the app UI (upload, review, history, account, admin). Calls the engine over HTTP. | Needs an engine at `BACKEND_URL` |
+| `web/` | Paperlift: public site (FR), sign-up/login, accounts with a plan and an invoice counter, and the app UI (upload, review, history, account, admin). Calls the engine over HTTP. | Needs an engine at `BACKEND_URL` |
 
 **How they talk:** `web` forwards the browser's `/api/*` calls to the engine with `X-API-Key: $BACKEND_API_KEY`
 and `X-Owner: user-<id>`. The engine tags uploads with that owner and only shows each owner its own rows
@@ -233,7 +233,7 @@ shipping mapping, skew, misread digits, stamps, and absent fields staying null.
 | File | Purpose |
 |---|---|
 | `backend/tests/test_owner.py` | Tenant isolation (X-Owner) and the API key |
-| `web/webapp/` | Facturo: `main.py` (pages, auth, admin, engine proxy + quota), `db.py` (accounts, sessions, counter), `plans.py` |
+| `web/webapp/` | Paperlift: `main.py` (pages, auth, admin, engine proxy + quota), `db.py` (accounts, sessions, counter), `plans.py` |
 | `web/static/` | Site (`index.html`), `inscription.html`, `connexion.html`, app (`app.html`, `js/app.js`), styles |
 | `app/ingest.py` | Stage 1: type, integrity, SHA-256, metadata |
 | `app/documents.py` | Stage 2: page kinds, adaptive render DPI, quality, orientation |

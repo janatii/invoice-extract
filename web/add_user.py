@@ -1,4 +1,4 @@
-"""Create (or update) a Facturo account from the command line.
+"""Create (or update) a Paperlift account from the command line.
 
     python add_user.py <role> <email> <password> [--plan PLAN]
 
@@ -21,7 +21,7 @@ from webapp.main import EMAIL_RE
 
 
 def main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(description="Create or update a Facturo account.")
+    ap = argparse.ArgumentParser(description="Create or update a Paperlift account.")
     ap.add_argument("role", choices=["admin", "user"])
     ap.add_argument("email")
     ap.add_argument("password", help='password, or "-" to type it')

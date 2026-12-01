@@ -1,10 +1,11 @@
-/* Facturo design tokens and shared elements (site, auth pages and app). */
+/* Paperlift design tokens and shared elements (site, auth pages and app).
+   Palette: teal (brand, actions) + sunflower (highlights, secondary CTA) on teal-tinted neutrals. */
 :root {
-  --bg: #FBFBF9; --bg-alt: #F1F2EE; --panel: #FFFFFF; --ink: #12201B; --ink-2: #3B4A44; --muted: #5A6862;
-  --line: #E1E4DE; --line-2: #CFD4CD; --accent: #0B6B4F; --accent-hover: #08513C; --accent-soft: #EEF6F2;
-  --accent-ink: #0B5A43; --saffron: #E9B65A; --saffron-soft: #F6EBD2; --saffron-ink: #6B5313;
-  --dark: #12201B; --dark-2: #22332C; --dark-line: #2A3A34; --dark-muted: #B4BFB9;
-  --ok: #1F7A4D; --warn: #9A6A12; --err: #B42318; --hl: #E9B65A;
+  --bg: #FAFCFC; --bg-alt: #EEF4F4; --panel: #FFFFFF; --ink: #0B2427; --ink-2: #34494C; --muted: #56696C;
+  --line: #DCE6E7; --line-2: #C8D5D6; --accent: #0E7C86; --accent-hover: #0A626A; --accent-soft: #E8F5F6;
+  --accent-ink: #0A5C63; --sun: #FFC93C; --sun-hover: #F2B825; --sun-soft: #FFF2CC; --sun-ink: #6B4E00;
+  --dark: #0B2427; --dark-2: #163539; --dark-line: #224145; --dark-muted: #AEC2C4;
+  --ok: #1F7A4D; --warn: #9A6A12; --err: #B42318; --hl: #FFC93C;
   --radius: 10px; --radius-sm: 8px;
   --font: Inter, system-ui, -apple-system, "Segoe UI", sans-serif;
   --display: "Space Grotesk", Inter, system-ui, sans-serif;
@@ -36,8 +37,8 @@ h1, h2, h3 { font-family: var(--display); letter-spacing: -0.02em; line-height: 
 .btn.ghost:hover { background: var(--bg-alt); color: var(--ink); }
 .btn.plain { background: none; color: var(--ink); padding: 0 12px; }
 .btn.plain:hover { background: var(--bg-alt); }
-.btn.saffron { background: var(--saffron); color: var(--ink); }
-.btn.saffron:hover { background: #DDA444; color: var(--ink); }
+.btn.sun { background: var(--sun); color: var(--ink); }
+.btn.sun:hover { background: var(--sun-hover); color: var(--ink); }
 .btn.dark { background: var(--dark); color: #fff; }
 .btn.dark:hover { background: #000; }
 .btn.danger { background: none; color: var(--err); border-color: currentColor; }
@@ -47,7 +48,7 @@ h1, h2, h3 { font-family: var(--display); letter-spacing: -0.02em; line-height: 
 }
 
 .pill { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; font-weight: 600; letter-spacing: .04em;
-  text-transform: uppercase; padding: 5px 11px; border-radius: 999px; background: var(--saffron-soft); color: var(--saffron-ink); }
+  text-transform: uppercase; padding: 5px 11px; border-radius: 999px; background: var(--sun-soft); color: var(--sun-ink); }
 
 .field { display: flex; flex-direction: column; gap: 6px; font-size: 14px; font-weight: 600; min-width: 0; }
 .field small { font-weight: 400; color: var(--muted); }

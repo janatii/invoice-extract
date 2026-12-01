@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Developer documentation — Facturo</title>
+<title>Developer documentation — Paperlift</title>
 <link rel="icon" href="/static/favicon.svg" type="image/svg+xml">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
@@ -15,7 +15,7 @@
 <header class="docs-top">
   <div class="wrap">
     <div style="display:flex;align-items:center;gap:6px">
-      <a class="brand" href="/app"><img src="/static/favicon.svg" width="28" height="28" alt=""><span>Facturo</span></a>
+      <a class="brand" href="/app"><img src="/static/favicon.svg" width="28" height="28" alt=""><span>Paperlift</span></a>
       <span class="tag">Developers</span>
     </div>
     <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
@@ -51,7 +51,7 @@
 
   <main class="doc">
     <h1>Receive your invoices in your ERP</h1>
-    <p class="lead">As soon as an invoice is validated in Facturo, we send it to your system as JSON over HTTP (a webhook). This page explains how to receive it, authenticate it and record it in your accounting.</p>
+    <p class="lead">As soon as an invoice is validated in Paperlift, we send it to your system as JSON over HTTP (a webhook). This page explains how to receive it, authenticate it and record it in your accounting.</p>
 
     <div class="mine" id="mine" hidden>
       <b>Your configuration</b>
@@ -80,13 +80,13 @@
     <section id="quickstart">
       <h2>Quick start</h2>
       <ol class="steps-n">
-        <li><span>Create a public HTTPS endpoint on your server that accepts a JSON <code>POST</code>, for example <code>https://erp.your-company.com/webhooks/facturo</code>.</span></li>
-        <li><span>In Facturo, open <b>Compte › Webhook et authentification</b> (Account › Webhook and authentication), paste the URL and click <b>Enregistrer</b> (Save). A <b>signing secret</b> is created: copy it into your server's configuration.</span></li>
+        <li><span>Create a public HTTPS endpoint on your server that accepts a JSON <code>POST</code>, for example <code>https://erp.your-company.com/webhooks/paperlift</code>.</span></li>
+        <li><span>In Paperlift, open <b>Compte › Webhook et authentification</b> (Account › Webhook and authentication), paste the URL and click <b>Enregistrer</b> (Save). A <b>signing secret</b> is created: copy it into your server's configuration.</span></li>
         <li><span>If your server requires authentication (token, password, OAuth2…), choose it in the same tab.</span></li>
         <li><span>On your server, <a href="#signature">verify the signature</a>, store the invoice, then answer <code>200</code> within 10 seconds.</span></li>
         <li><span>Click <b>Envoyer un test</b> (Send a test): you receive an <code>invoice.test</code> event. Then validate a real invoice to receive an <code>invoice.validated</code>.</span></li>
       </ol>
-      <div class="note"><b>Interface language</b>The Facturo app itself is in French. Button and tab names are given here in French, with their English meaning in brackets.</div>
+      <div class="note"><b>Interface language</b>The Paperlift app itself is in French. Button and tab names are given here in French, with their English meaning in brackets.</div>
     </section>
 
     <section id="events">
@@ -103,7 +103,7 @@
 
     <section id="request">
       <h2>The HTTP request</h2>
-      <div class="code"><span class="lang">http</span><button class="copy" type="button">Copy</button><pre><code>POST /webhooks/facturo HTTP/1.1
+      <div class="code"><span class="lang">http</span><button class="copy" type="button">Copy</button><pre><code>POST /webhooks/paperlift HTTP/1.1
 Host: erp.your-company.com
 Content-Type: application/json
 User-Agent: Facturo-Webhook/1.0
@@ -196,7 +196,7 @@ Authorization: Bearer …            (depending on the authentication you chose)
       <table class="ref">
         <thead><tr><th>Field</th><th>Type</th><th>Description</th></tr></thead>
         <tbody>
-          <tr><td><code>id</code></td><td>integer</td><td>Facturo id of the invoice. <b>Use it as your key</b> to avoid duplicates.</td></tr>
+          <tr><td><code>id</code></td><td>integer</td><td>Paperlift id of the invoice. <b>Use it as your key</b> to avoid duplicates.</td></tr>
           <tr><td><code>filename</code>, <code>mime_type</code></td><td>string</td><td>Name and type of the uploaded file.</td></tr>
           <tr><td><code>status</code></td><td>string</td><td>Always <code>validated</code> for this event.</td></tr>
           <tr><td><code>confidence</code></td><td>number 0-1</td><td>Overall extraction confidence.</td></tr>
@@ -236,7 +236,7 @@ Authorization: Bearer …            (depending on the authentication you chose)
 
     <section id="signature">
       <h2>Verifying the signature</h2>
-      <p>The signature proves the call comes from Facturo and that the content wasn't altered. It is always present, whatever authentication you chose.</p>
+      <p>The signature proves the call comes from Paperlift and that the content wasn't altered. It is always present, whatever authentication you chose.</p>
       <ol>
         <li>Read <code>X-Facturo-Timestamp</code>. Reject the call if it is more than <b>5 minutes</b> away from your clock (replay protection).</li>
         <li>Compute <code>HMAC-SHA256(secret, timestamp + "." + body)</code> over the <b>raw body</b>, byte for byte, before any JSON parsing.</li>
@@ -250,10 +250,10 @@ Authorization: Bearer …            (depending on the authentication you chose)
 from flask import Flask, abort, request
 
 app = Flask(__name__)
-SECRET = os.environ["FACTURO_SECRET"]          # whsec_… copied from Facturo
+SECRET = os.environ["PAPERLIFT_SECRET"]          # whsec_… copied from Paperlift
 
-@app.post("/webhooks/facturo")
-def facturo():
+@app.post("/webhooks/paperlift")
+def paperlift():
     body = request.get_data()                  # raw bytes
     ts = request.headers.get("X-Facturo-Timestamp", "0")
     if not ts.isdigit() or abs(time.time() - int(ts)) &gt; 300:
@@ -268,7 +268,7 @@ def facturo():
         save_invoice(event["invoice"])          # your code (idempotent: key invoice.id)
     return "", 200</code></pre></div>
         <div class="code"><button class="copy" type="button">Copy</button><pre><code>&lt;?php
-$secret = getenv('FACTURO_SECRET');
+$secret = getenv('PAPERLIFT_SECRET');
 $body   = file_get_contents('php://input');            // raw body
 $ts     = $_SERVER['HTTP_X_FACTURO_TIMESTAMP'] ?? '';
 $sig    = $_SERVER['HTTP_X_FACTURO_SIGNATURE'] ?? '';
@@ -287,10 +287,10 @@ http_response_code(200);</code></pre></div>
         <div class="code"><button class="copy" type="button">Copy</button><pre><code>const crypto = require("crypto");
 const express = require("express");
 const app = express();
-const SECRET = process.env.FACTURO_SECRET;
+const SECRET = process.env.PAPERLIFT_SECRET;
 
 // express.raw: keep the raw body for the signature
-app.post("/webhooks/facturo", express.raw({ type: "application/json" }), (req, res) =&gt; {
+app.post("/webhooks/paperlift", express.raw({ type: "application/json" }), (req, res) =&gt; {
   const ts = req.get("X-Facturo-Timestamp") || "";
   const sig = req.get("X-Facturo-Signature") || "";
   const expected = "sha256=" + crypto.createHmac("sha256", SECRET)
@@ -310,9 +310,9 @@ using System.Text;
 using System.Text.Json;
 
 var app = WebApplication.CreateBuilder(args).Build();
-var secret = Environment.GetEnvironmentVariable("FACTURO_SECRET")!;
+var secret = Environment.GetEnvironmentVariable("PAPERLIFT_SECRET")!;
 
-app.MapPost("/webhooks/facturo", async (HttpRequest req) =&gt;
+app.MapPost("/webhooks/paperlift", async (HttpRequest req) =&gt;
 {
     using var ms = new MemoryStream();
     await req.Body.CopyToAsync(ms);
@@ -343,7 +343,7 @@ app.Run();</code></pre></div>
 
     <section id="authentication">
       <h2>Authentication</h2>
-      <p>On top of the signature, Facturo can present the credentials your server or API gateway expects. Choose them in <b>Compte › Webhook et authentification</b>.</p>
+      <p>On top of the signature, Paperlift can present the credentials your server or API gateway expects. Choose them in <b>Compte › Webhook et authentification</b>.</p>
       <table class="ref">
         <thead><tr><th>Option</th><th>What you receive</th><th>When to use it</th></tr></thead>
         <tbody>
@@ -355,7 +355,7 @@ app.Run();</code></pre></div>
         </tbody>
       </table>
       <h3>OAuth2 (client credentials)</h3>
-      <p>Enter the token URL, the <code>client_id</code>, the <code>client_secret</code> and optionally the <code>scope</code>. Before calling your webhook, Facturo requests a token:</p>
+      <p>Enter the token URL, the <code>client_id</code>, the <code>client_secret</code> and optionally the <code>scope</code>. Before calling your webhook, Paperlift requests a token:</p>
       <div class="code"><span class="lang">http</span><button class="copy" type="button">Copy</button><pre><code>POST /oauth2/token HTTP/1.1
 Host: login.your-company.com
 Content-Type: application/x-www-form-urlencoded
@@ -385,8 +385,8 @@ grant_type=client_credentials&amp;scope=invoices.write</code></pre></div>
         <li>the invoice was corrected and validated again;</li>
         <li>a user resent it from the history.</li>
       </ul>
-      <p>Use <code>invoice.id</code> as the key: <b>create</b> the document if the id is new, <b>update</b> it otherwise (or ignore it if it is already posted). Keep the Facturo id in your ERP, for example in the document's "external reference" field.</p>
-      <p>To catch a supplier duplicate (the same invoice uploaded twice), also compare <code>data.vendor.ice</code> + <code>data.invoice_number</code>. Facturo already flags it in <code>validation.issues</code> (code <code>duplicate_invoice</code>).</p>
+      <p>Use <code>invoice.id</code> as the key: <b>create</b> the document if the id is new, <b>update</b> it otherwise (or ignore it if it is already posted). Keep the Paperlift id in your ERP, for example in the document's "external reference" field.</p>
+      <p>To catch a supplier duplicate (the same invoice uploaded twice), also compare <code>data.vendor.ice</code> + <code>data.invoice_number</code>. Paperlift already flags it in <code>validation.issues</code> (code <code>duplicate_invoice</code>).</p>
     </section>
 
     <section id="erp">
@@ -397,7 +397,7 @@ grant_type=client_credentials&amp;scope=invoices.write</code></pre></div>
       <h3>2. Post the purchase entry</h3>
       <p>Example for a purchase invoice under the Moroccan chart of accounts (CGNC). The accounts are indicative: adapt them to your own chart and to the type of purchase.</p>
       <table class="ref">
-        <thead><tr><th>Account</th><th>Label</th><th>Debit</th><th>Credit</th><th>Facturo field</th></tr></thead>
+        <thead><tr><th>Account</th><th>Label</th><th>Debit</th><th>Credit</th><th>Paperlift field</th></tr></thead>
         <tbody>
           <tr><td>6111 / 6121 / 6125…</td><td>Purchases (goods, materials, non-stocked)</td><td>4,690.00</td><td></td><td><code>subtotal</code>, or each <code>line_items[].amount</code></td></tr>
           <tr><td>34552</td><td>State, recoverable VAT on expenses</td><td>938.00</td><td></td><td><code>taxes[].amount</code> (one line per rate)</td></tr>
@@ -443,7 +443,7 @@ grant_type=client_credentials&amp;scope=invoices.write</code></pre></div>
       <ul>
         <li><b>Envoyer un test</b> (Compte › Webhook et authentification) sends an <code>invoice.test</code> and shows your server's answer.</li>
         <li>To look at requests before writing your code, temporarily use a public request-inspection URL, then replace it with yours.</li>
-        <li>During development, expose your local server through an HTTPS tunnel (ngrok, Cloudflare Tunnel…): Facturo only calls public addresses.</li>
+        <li>During development, expose your local server through an HTTPS tunnel (ngrok, Cloudflare Tunnel…): Paperlift only calls public addresses.</li>
         <li>Then validate a real invoice and follow its status in the Webhook column of <b>Historique</b>.</li>
       </ul>
     </section>

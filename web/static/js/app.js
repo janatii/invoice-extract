@@ -1,4 +1,4 @@
-// Facturo app: upload + live queue, history / review queue, review dialog, account and admin.
+// Paperlift app: upload + live queue, history / review queue, review dialog, account and admin.
 // Every /api call goes to the web service, which checks the session and the plan's quota and
 // forwards to the extraction engine.
 
@@ -53,7 +53,7 @@ function renderUsage() {
   $("#limit").hidden = !full;
   if (!limited) {
     $("#usage-mini").innerHTML = `<b>${u.used}</b> facture${u.used > 1 ? "s" : ""}${u.period === "month" ? " ce mois-ci" : ""}`;
-    $("#hello-sub").textContent = "Déposez vos factures : Facturo lit, extrait et vérifie chaque champ.";
+    $("#hello-sub").textContent = "Déposez vos factures : Paperlift lit, extrait et vérifie chaque champ.";
     return;
   }
   const pct = Math.min(100, Math.round((u.used / u.quota) * 100));
@@ -73,7 +73,7 @@ function renderUsage() {
     : `Vous avez atteint les ${u.quota} factures de votre formule ${u.plan_label}${period}.`;
   $("#hello-sub").textContent = me.plan === "free"
     ? `Votre essai comprend ${u.quota} extractions complètes. Aucune carte bancaire n'est demandée.`
-    : "Déposez vos factures : Facturo lit, extrait et vérifie chaque champ.";
+    : "Déposez vos factures : Paperlift lit, extrait et vérifie chaque champ.";
 }
 
 $("#logout").onclick = async () => { try { await postJSON("/auth/logout"); } finally { location.href = "/"; } };

@@ -1,4 +1,4 @@
-# Facturo web: public site, accounts (plans + invoice counter) and the app UI.
+# Paperlift web: public site, accounts (plans + invoice counter) and the app UI.
 # Talks to the extraction engine (../backend) over HTTP at BACKEND_URL.
 FROM python:3.12-slim
 

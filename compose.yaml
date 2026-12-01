@@ -1,4 +1,4 @@
-# Facturo / Invoice Extract in Docker (built on the target host, e.g. rpi5):
+# Paperlift / Invoice Extract in Docker (built on the target host, e.g. rpi5):
 #   git clone <repo> && cd invoice-extract
 #   cp .env.example .env        # then edit: POSTGRES_PASSWORD, BACKEND_API_KEY, model/OCR LAN URLs
 #   docker compose up -d --build --remove-orphans

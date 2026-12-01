@@ -6,7 +6,7 @@
 <meta name="theme-color" content="#FFFFFF">
 <meta name="mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-capable" content="yes">
-<title>Facturo</title>
+<title>Paperlift</title>
 <link rel="icon" href="/static/favicon.svg" type="image/svg+xml">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
@@ -16,7 +16,7 @@
 </head>
 <body>
 <header class="topbar">
-  <a class="brand" href="/app"><img src="/static/favicon.svg" width="28" height="28" alt=""><span>Facturo</span></a>
+  <a class="brand" href="/app"><img src="/static/favicon.svg" width="28" height="28" alt=""><span>Paperlift</span></a>
   <span id="plan-pill" class="pill"></span>
   <nav class="tabs" aria-label="Sections">
     <button data-tab="extract" class="active">Extraire</button>
@@ -37,7 +37,7 @@
   <section id="tab-extract" class="tab active">
     <div class="page-head">
       <h1 id="hello">Extraire des factures</h1>
-      <p class="muted" id="hello-sub">Déposez vos factures : Facturo lit, extrait et vérifie chaque champ.</p>
+      <p class="muted" id="hello-sub">Déposez vos factures : Paperlift lit, extrait et vérifie chaque champ.</p>
     </div>
 
     <section id="quota" class="panel quota" aria-label="Quota de factures" hidden>
@@ -67,7 +67,7 @@
         <p>Vos extractions restent consultables, modifiables et exportables. Choisissez une formule pour continuer à importer.</p>
       </div>
       <div class="limit-actions">
-        <button class="btn saffron" type="button" data-goto="account">Choisir une formule</button>
+        <button class="btn sun" type="button" data-goto="account">Choisir une formule</button>
       </div>
     </section>
 
@@ -137,7 +137,7 @@
           <h2 class="row" style="justify-content:space-between">Adresse de réception <a class="small" href="/docs" target="_blank" rel="noopener" style="font-weight:600">Documentation développeur →</a></h2>
           <p class="small muted" style="margin:0 0 12px">Chaque facture validée est envoyée en JSON (POST) à cette adresse, dès sa validation. En cas d'erreur ou de délai dépassé, nous réessayons après 10 s, 1 min, 2 min, 5 min et 10 min.</p>
           <form id="webhook-form" class="webhook-form">
-            <label class="field">URL<input name="webhook_url" type="url" placeholder="https://votre-erp.ma/webhooks/facturo" autocomplete="off"></label>
+            <label class="field">URL<input name="webhook_url" type="url" placeholder="https://votre-erp.ma/webhooks/paperlift" autocomplete="off"></label>
             <div class="row"><button class="btn" type="submit">Enregistrer</button><button class="btn ghost" type="button" id="webhook-test">Envoyer un test</button></div>
           </form>
           <p class="small" id="webhook-last" style="margin:12px 0 0"></p>
@@ -191,7 +191,7 @@
 
         <section class="panel pad hook-wide" id="signature-panel">
           <h2>Signature</h2>
-          <p class="small muted" style="margin:0 0 12px">Toujours active. Elle prouve que l'appel vient de Facturo et que le contenu n'a pas été modifié.</p>
+          <p class="small muted" style="margin:0 0 12px">Toujours active. Elle prouve que l'appel vient de Paperlift et que le contenu n'a pas été modifié.</p>
           <div id="signature-off" class="small muted">Enregistrez une URL pour obtenir votre secret de signature.</div>
           <div id="signature-on" hidden>
             <div class="secret-row">
@@ -226,7 +226,7 @@ def verifier(headers, corps: bytes, secret: str) -> bool:
 $corps = file_get_contents('php://input');
 $ts    = $_SERVER['HTTP_X_FACTURO_TIMESTAMP'] ?? '';
 $sig   = $_SERVER['HTTP_X_FACTURO_SIGNATURE'] ?? '';
-$attendu = 'sha256=' . hash_hmac('sha256', $ts . '.' . $corps, getenv('FACTURO_SECRET'));
+$attendu = 'sha256=' . hash_hmac('sha256', $ts . '.' . $corps, getenv('PAPERLIFT_SECRET'));
 if (abs(time() - (int)$ts) &gt; 300 || !hash_equals($attendu, $sig)) {
     http_response_code(401); exit;
 }

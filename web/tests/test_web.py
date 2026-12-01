@@ -195,7 +195,7 @@ def test_onprem_mode(client, monkeypatch):
 
 
 def test_pages(client):
-    assert "Facturo" in client.get("/").text
+    assert "Paperlift" in client.get("/").text
     assert client.get("/app", follow_redirects=False).status_code == 302
     signup(client)
     assert client.get("/app").status_code == 200
