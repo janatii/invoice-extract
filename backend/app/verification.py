@@ -27,7 +27,7 @@ VAT_RATES = {
     "CH": {8.1, 3.8, 2.6, 0}, "IE": {23, 13.5, 9, 4.8, 0},
 }
 _TIMBRE = re.compile(r"timbre", re.I)   # Moroccan droit de timbre: 0.25 % of the TTC amount on cash payments
-_EXEMPTION = re.compile(r"exon[ée]r|suspension\s+de\s+(la\s+)?tva|en\s+suspension|art(icle)?\.?\s*9[12]|293\s*b|auto-?liquidation|reverse\s+charge|tva\s+non\s+applicable|"
+_EXEMPTION = re.compile(r"exon[ée]r|suspension\s+de\s+(la\s+)?tva|en\s+suspension|art(icle)?\.?\s*9[12]\b|293\s*b|auto-?liquidation|reverse\s+charge|tva\s+non\s+applicable|"
                         r"vat\s+exempt|exempt(ed)?\s+from\s+vat|art(icle)?\.?\s*262|hors\s+champ", re.I)
 _ISO_CURRENCIES = {"EUR", "USD", "GBP", "CHF", "MAD", "CAD", "AUD", "JPY", "CNY", "INR", "XOF", "XAF", "TND",
                    "DZD", "SEK", "NOK", "DKK", "PLN", "CZK", "HUF", "RON", "BGN", "TRY", "AED", "SAR", "BRL",
@@ -366,12 +366,16 @@ def _arithmetic(r: _Report, d: dict, sources: dict, text: str):
     if not taxes and exempt:
         r.issue("vat_exempt", "info", "VAT exemption or reverse charge mentioned on the invoice.")
 
-    # amount due = total - amount paid
+    # amount due = total - withholding at source (RAS) - amount paid
     due, paid = _num(d.get("amount_due")), _num(d.get("amount_paid"))
+    wh = abs(_num(d.get("withholding_tax")) or 0)
     if due is not None and total is not None:
-        ok = any(_close(due, c) for c in (total - (paid or 0), 0.0 if paid and _close(paid, total) else total))
-        r.check("amount_due", ok, ["amount_due", "total", "amount_paid"],
-                f"Amount due {_money(due)} ≠ total {_money(total)} - paid {_money(paid or 0)} (deposit or credit?)",
+        net = total - wh
+        ok = any(_close(due, c) for c in (net - (paid or 0), 0.0 if paid and _close(paid, net) else net))
+        r.check("amount_due", ok, ["amount_due", "total", "amount_paid"] + (["withholding_tax"] if wh else []),
+                f"Amount due {_money(due)} ≠ total {_money(total)}"
+                + (f" - withholding {_money(wh)}" if wh else "")
+                + f" - paid {_money(paid or 0)} (deposit or credit?)",
                 severity="warning")
     else:
         r.check("amount_due", None, [])

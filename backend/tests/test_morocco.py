@@ -104,7 +104,7 @@ def test_summary_line_classification_moroccan_labels():
     assert repair.classify_summary_line("TVA 14%", True) == "tax"
     assert repair.classify_summary_line("Transport", False) == "shipping"
     assert repair.classify_summary_line("Remise 5%", False) == "discount"
-    assert repair.classify_summary_line("Retenue à la source", False) == "other"
+    assert repair.classify_summary_line("Retenue à la source", False) == "withholding"
     assert repair.classify_summary_line("Net à payer", False) == "summary"
 
 

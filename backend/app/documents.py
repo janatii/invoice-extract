@@ -20,6 +20,8 @@ import numpy as np
 import pymupdf
 from PIL import Image, ImageOps
 
+from . import rtl
+
 PDF_MIME = "application/pdf"
 MIN_DPI, MAX_DPI = 150, 300
 
@@ -227,7 +229,7 @@ def load_pages(data: bytes, mime: str | None, cfg: dict) -> list[Page]:
             kind = page_kind(p)
             page = Page(p.number + 1, kind, width=p.rect.width, height=p.rect.height)
             if kind == "digital":
-                page.text = p.get_text("text", sort=True)
+                page.text = "\n".join(rtl.fix_all(p.get_text("text", sort=True).split("\n")))
                 page.orientation = _text_orientation(p)
                 page.layout = native_layout(p, page.number)
                 page.info["chars"] = len(page.text)

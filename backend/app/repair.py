@@ -96,6 +96,55 @@ def _quantity_from_row(item: dict, src: dict, lang: str | None):
     return None
 
 
+_NUMERIC_COLS = ("quantity", "unit_price", "amount")
+
+
+def _no_numbers(it: dict, orig: dict) -> bool:
+    return all(it.get(k) is None and not clean_text(orig.get(k)) for k in _NUMERIC_COLS)
+
+
+def _join(a: str | None, b: str | None, sep: str) -> str | None:
+    a, b = clean_text(a), clean_text(b)
+    if not a or not b:
+        return a or b
+    return a + b if a.endswith(("-", "/")) else a + sep + b
+
+
+def merge_continuation_rows(data: dict, sources: dict) -> list[dict]:
+    """A row with no quantity, unit price or amount after a real item is the wrapped second line of that
+    item ("AUD-FISC-" / "Q4", a subtitle): fold its reference and description into the item above."""
+    items = data.get("line_items") or []
+    if len(items) < 2:
+        return []
+    old_src = {i: sources.get(f"line_items[{i}]") or {} for i in range(len(items))}
+    kept, kept_src, issues = [], [], []
+    for i, it in enumerate(items):
+        src = old_src[i]
+        orig = src.get("original_value") if isinstance(src.get("original_value"), dict) else {}
+        if kept and _no_numbers(it, orig) and (it.get("reference") or it.get("description")):
+            prev, psrc = kept[-1], kept_src[-1]
+            prev["reference"] = _join(prev.get("reference"), it.get("reference"), " ")
+            prev["description"] = _join(prev.get("description"), it.get("description"), " — ")
+            psrc.setdefault("evidence", []).extend(src.get("evidence") or [])
+            psrc.setdefault("cited", []).extend(src.get("cited") or [])
+            psrc.setdefault("repairs", []).append(f"merged wrapped row {i + 1}")
+            psrc["normalized_value"] = dict(prev)
+            issues.append({"code": "merged_continuation_row", "severity": "info",
+                           "fields": [f"line_items[{len(kept) - 1}]"],
+                           "message": f"Row {i + 1} had no quantity, price or amount: merged into line {len(kept)}"})
+            continue
+        kept.append(it)
+        kept_src.append(src)
+    if issues:
+        for k in [k for k in sources if k.startswith("line_items[")]:
+            del sources[k]
+        for i, s in enumerate(kept_src):
+            if s:
+                sources[f"line_items[{i}]"] = s
+        data["line_items"] = kept
+    return issues
+
+
 def fix_line_items(data: dict, sources: dict, lang: str | None) -> list[dict]:
     issues = []
     for i, it in enumerate(data.get("line_items") or []):
@@ -122,13 +171,17 @@ _TAX = re.compile(r"\b(t\.?v\.?a|vat|tax(e|es)?|gst|hst|pst|qst|tps|tvq|iva|mwst
 _SHIP = re.compile(r"\b(shipping|freight|delivery|carriage|postage|s\s*&\s*h|handling|frais\s+de\s+port|port|"
                    r"livraison|transport|exp[ée]dition|fret)\b", re.I)
 _DISC = re.compile(r"\b(discount|remise|rabais|ristourne|escompte|r[ée]duction|promo(tion)?|coupon|rebate)\b", re.I)
+_WITHHOLD = re.compile(r"\b(retenue\s+(?:à|a)\s+la\s+source|retenue|r\.?a\.?s|withholding|withheld|"
+                       r"pr[ée]compte)\b|اقتطاع|حجز\s+في\s+المنبع", re.I)
 _SUMMARY = re.compile(r"\b(sub-?\s?total|total|net|balance|amount\s+due|montant|deposit|acompte|paid|pay[ée]|"
                       r"solde|reste)\b", re.I)
 
 
 def classify_summary_line(label: str | None, has_rate: bool) -> str:
-    """-> tax | shipping | discount | summary | other"""
+    """-> withholding | tax | shipping | discount | summary | other"""
     s = label or ""
+    if _WITHHOLD.search(s):
+        return "withholding"
     if _TAX.search(s) or re.search(r"zero[- ]rated|exempt|exon[ée]r", s, re.I):
         return "tax"
     if _SHIP.search(s):
@@ -164,6 +217,8 @@ def clean_taxes(data: dict, sources: dict) -> list[dict]:
         amount_src = sources.get(f"taxes[{i}].amount")
         if kind == "tax":
             kept.append(i)
+        elif kind == "withholding":
+            _move(data, sources, "withholding_tax", t.get("amount"), amount_src, label, issues)
         elif kind in ("shipping", "discount"):
             _move(data, sources, kind, t.get("amount") if t.get("amount") is not None else t.get("base"),
                   amount_src, label, issues)
@@ -343,12 +398,30 @@ def drop_unsupported(data: dict, sources: dict, document: dict) -> list[dict]:
              "message": "Not printed on the document, cleared (originals kept in sources): " + ", ".join(dropped)}]
 
 
+def infer_tax_bases(data: dict, sources: dict) -> list[dict]:
+    """Missing base of a rated tax line: amount / rate (TVA 20 % of 5 540 -> base 27 700)."""
+    filled = []
+    for i, t in enumerate(data.get("taxes") or []):
+        rate, amount = t.get("rate"), t.get("amount")
+        if t.get("base") is None and isinstance(rate, (int, float)) and rate > 0 and isinstance(amount, (int, float)):
+            t["base"] = round(abs(amount) * 100 / rate, 2)
+            sources[f"taxes[{i}].base"] = {"original_value": None, "normalized_value": t["base"], "evidence": [],
+                                           "cited": [], "inferred_from": f"taxes[{i}].amount / rate"}
+            filled.append(f"taxes[{i}].base")
+    if not filled:
+        return []
+    return [{"code": "tax_base_inferred", "severity": "info", "fields": filled,
+             "message": "Tax base not printed; computed as amount / rate"}]
+
+
 # ---------------------------------------------------------------- entry point
 
 def apply(data: dict, sources: dict, document: dict, lang: str | None = None) -> list[dict]:
     """Mutates data and sources in place; returns the issues to show the reviewer."""
-    issues = fix_line_items(data, sources, lang)
+    issues = merge_continuation_rows(data, sources)
+    issues += fix_line_items(data, sources, lang)
     issues += clean_taxes(data, sources)
+    issues += infer_tax_bases(data, sources)
     issues += fix_discount_sign(data, sources)
     issues += fix_shipping(data, sources, document, lang)
     issues += fix_stamps(data, sources, document)

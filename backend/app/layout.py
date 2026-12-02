@@ -22,6 +22,8 @@ import re
 import httpx
 import pymupdf
 
+from . import rtl
+
 log = logging.getLogger("invoice.layout")
 
 
@@ -90,6 +92,18 @@ def native_layout(page: pymupdf.Page, number: int) -> dict:
         wb = box((x0, y0, x1, y1))
         owner = bno_to_id.get(bno) or next((t["id"] for t in tables if _inside(wb, t["bbox"])), None)
         words.append([*wb, word, owner])
+
+    # Arabic written in visual order by the PDF generator -> logical order (app/rtl.py). Text blocks and
+    # table cells are judged as separate groups: PyMuPDF can return one in logical, the other in visual order.
+    texts = [b for b in ordered if b["type"] == "text"]
+    for b, t in zip(texts, rtl.fix_all([b["text"] for b in texts])):
+        b["text"] = t
+    for t in (b for b in ordered if b["type"] == "table"):
+        flat = rtl.fix_all([c for row in t["rows"] for c in row])
+        it = iter(flat)
+        t["rows"] = [[next(it) for _ in row] for row in t["rows"]]
+    for wd, t in zip(words, rtl.fix_all([wd[4] for wd in words])):
+        wd[4] = t
 
     return {"page": number, "source": "native", "width": round(w, 1), "height": round(h, 1),
             "blocks": ordered, "words": words}

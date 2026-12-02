@@ -355,10 +355,10 @@ const PARTY_FIELDS = [["name", "Raison sociale"], ["address", "Adresse"], ["ice"
   ["rc", "RC"], ["patente", "Patente"], ["cnss", "CNSS"], ["tax_id", "SIREN / SIRET"], ["vat_number", "N° TVA intracom."],
   ["email", "E-mail"], ["phone", "Téléphone"], ["iban", "RIB / IBAN"]];
 const AMOUNT_FIELDS = [["subtotal", "Total HT"], ["discount", "Remise"], ["shipping", "Frais de port / transport"],
-  ["total", "Total TTC"], ["amount_paid", "Acompte / déjà réglé"], ["amount_due", "Net à payer"]];
+  ["total", "Total TTC"], ["withholding_tax", "Retenue à la source (RAS)"], ["amount_paid", "Acompte / déjà réglé"], ["amount_due", "Net à payer"]];
 const OTHER_FIELDS = [["payment_terms", "Mode / conditions de règlement"], ["payment_details", "Coordonnées bancaires"],
   ["notes", "Notes (dont montant en lettres)"]];
-const NUMERIC = new Set(["subtotal", "discount", "shipping", "total", "amount_paid", "amount_due", "rate", "base", "amount",
+const NUMERIC = new Set(["subtotal", "discount", "shipping", "total", "withholding_tax", "amount_paid", "amount_due", "rate", "base", "amount",
   "quantity", "unit_price", "tax_rate"]);
 const TAX_COLS = [["label", "Libellé"], ["rate", "Taux %"], ["base", "Base HT"], ["amount", "Montant"]];
 const ITEM_COLS = [["reference", "Réf."], ["description", "Désignation"], ["quantity", "Qté"], ["unit", "Unité"],

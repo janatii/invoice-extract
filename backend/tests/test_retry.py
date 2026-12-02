@@ -63,7 +63,7 @@ def test_model_down_then_reextract_reuses_ocr(monkeypatch, client, ocr):
     client.post(f"/api/invoices/{inv['id']}/reextract")
     inv = client.get(f"/api/invoices/{inv['id']}").json()
     assert ocr["calls"] == 1                        # OCR not redone
-    assert [c["name"] for c in calls] == ["invoice_header", "invoice_line_items"]   # both passes again
+    assert sorted(c["name"] for c in calls) == ["invoice_header", "invoice_line_items"]   # both passes again
     assert inv["pages"][0]["ocr_reused"] is True
     assert inv["status"] == "validated", inv["validation"]["issues"]
     assert inv["validation"]["evidence"]["total"] == "matched"

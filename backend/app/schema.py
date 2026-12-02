@@ -19,13 +19,13 @@ PARTY_KEYS = ["name", "address", "ice", "if_number", "rc", "patente", "cnss", "t
 ITEM_KEYS = ["reference", "description", "quantity", "unit", "unit_price", "discount", "tax_rate", "amount"]
 ITEM_NUMBERS = {"quantity", "unit_price", "discount", "tax_rate", "amount"}
 TAX_KEYS = ["label", "rate", "base", "amount"]
-MONEY_FIELDS = ["subtotal", "discount", "shipping", "total", "amount_paid", "amount_due"]
+MONEY_FIELDS = ["subtotal", "discount", "shipping", "total", "withholding_tax", "amount_paid", "amount_due"]
 DATE_FIELDS = ["invoice_date", "due_date"]
 TEXT_FIELDS = ["invoice_number", "purchase_order", "payment_terms", "payment_details", "notes"]
 DOC_TYPES = ["invoice", "receipt", "credit_note", "quote", "other"]
 FIELD_ORDER = ["document_type", "invoice_number", "invoice_date", "due_date", "purchase_order", "currency",
                "vendor", "customer", "line_items", "subtotal", "taxes", "discount", "shipping", "total",
-               "amount_paid", "amount_due", "payment_terms", "payment_details", "notes", "language"]
+               "withholding_tax", "amount_paid", "amount_due", "payment_terms", "payment_details", "notes", "language"]
 
 
 def _n(t: str) -> dict:
@@ -48,7 +48,9 @@ INVOICE_SCHEMA = _obj({  # shape of `data` (served at /api/schema)
     "subtotal": _n("number"),
     "taxes": {"type": "array", "items": _obj({"label": _n("string"), "rate": _n("number"),
                                               "base": _n("number"), "amount": _n("number")})},
-    **{k: _n("number") for k in ["discount", "shipping", "total", "amount_paid", "amount_due"]},
+    # withholding_tax: tax withheld by the customer ("Retenue à la source", RAS), a positive amount deducted
+    # from the total: amount_due = total - withholding_tax - amount_paid
+    **{k: _n("number") for k in ["discount", "shipping", "total", "withholding_tax", "amount_paid", "amount_due"]},
     "payment_terms": _n("string"), "payment_details": _n("string"), "notes": _n("string"),
     "language": _n("string"),
 })
@@ -66,7 +68,7 @@ HEADER_SCHEMA = _obj({
     "customer": _obj({k: _F for k in PARTY_KEYS}),
     "subtotal": _F,
     "taxes": {"type": "array", "items": _obj({"label": _F, "rate": _F, "base": _F, "amount": _F})},
-    **{k: _F for k in ["discount", "shipping", "total", "amount_paid", "amount_due",
+    **{k: _F for k in ["discount", "shipping", "total", "withholding_tax", "amount_paid", "amount_due",
                        "payment_terms", "payment_details", "notes"]},
 })
 
@@ -113,7 +115,9 @@ HEADER_PROMPT = f"""You extract invoice header and totals data.
   ("Remise", "Discount").
 - subtotal: total before tax ("Total HT", "Montant HT", "Net HT", "Subtotal"); total: amount including tax
   ("Total TTC", "Montant TTC", "Total"); amount_due: what remains to pay ("Net à payer", "Reste à payer",
-  "Amount due"); amount_paid: "Acompte", "Déjà réglé", "Avance".
+  "Amount due"); amount_paid: "Acompte", "Déjà réglé", "Avance". withholding_tax: tax withheld at source
+  ("Retenue à la source", "RAS", "Withholding tax"), never in taxes; total stays the TTC amount before it.
+- language: ISO 639-1 code of the main language of the document ("fr", "en", "ar"), nothing else.
 - invoice_number: "Facture N°", "N° de facture"; purchase_order: "Bon de commande", "BC N°", "Commande N°",
   "Marché N°"; due_date: "Échéance", "Date d'échéance", "Date limite de paiement"; payment_terms: "Mode de
   règlement", "Conditions de paiement" (e.g. "Chèque", "Virement", "Espèces", "60 jours fin de mois").
@@ -142,6 +146,30 @@ _CURRENCY_SYMBOLS = {"€": "EUR", "EUR": "EUR", "EURO": "EUR", "EUROS": "EUR", 
                      "$": "USD", "US$": "USD", "USD": "USD", "¥": "JPY", "₹": "INR", "CHF": "CHF",
                      "DH": "MAD", "DHS": "MAD", "MAD": "MAD", "د.م": "MAD", "DIRHAM": "MAD", "DIRHAMS": "MAD",
                      "FCFA": "XOF", "CFA": "XOF", "R$": "BRL", "C$": "CAD", "CA$": "CAD", "A$": "AUD"}
+
+
+_LANGS = {"fr": ("fr", "french", "français", "francais", "française"), "en": ("en", "english", "anglais"),
+          "ar": ("ar", "arabic", "arabe", "عربي", "العربية"), "es": ("es", "spanish", "español", "espagnol"),
+          "de": ("de", "german", "deutsch", "allemand"), "it": ("it", "italian", "italiano", "italien"),
+          "nl": ("nl", "dutch", "nederlands", "néerlandais"), "pt": ("pt", "portuguese", "português", "portugais")}
+
+
+def language_code(v) -> str | None:
+    """'French (with Arabic labels)' / 'Français' / 'fr-FR' -> 'fr'. The first language named wins."""
+    s = clean_text(v)
+    if not s:
+        return None
+    low = s.lower()
+    m = re.match(r"^([a-z]{2})(?:[-_][a-z]{2})?$", low)
+    if m:
+        return m.group(1)
+    best = None
+    for code, names in _LANGS.items():
+        for n in names:
+            hit = re.search(rf"(?<![a-zà-ÿ]){re.escape(n)}(?![a-zà-ÿ])", low) if len(n) > 2 else None
+            if hit and (best is None or hit.start() < best[0]):
+                best = (hit.start(), code)
+    return best[1] if best else low[:2] if re.fullmatch(r"[a-z]{2,3}", low) else None
 
 
 def to_number(v, lang: str | None = None):
@@ -294,6 +322,8 @@ def normalize(data: dict) -> dict:
                  for t in taxes if isinstance(t, dict) and any(not _empty(x) for x in t.values())]
         elif key in MONEY_FIELDS:
             v = to_number(v)
+            if key == "withholding_tax" and v is not None:
+                v = abs(v)   # printed as -2 550,00 or 2 550,00; always deducted
         elif key == "currency":
             v = currency_code(v) or clean_text(v)
         elif key == "document_type":

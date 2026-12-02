@@ -15,7 +15,7 @@ from .documents import Page, load_pages
 from .providers import PROVIDERS, ExtractionError, Result, image_part, text_part
 from .schema import (DATE_FIELDS, HEADER_PROMPT, HEADER_SCHEMA, ITEM_KEYS, ITEM_NUMBERS, ITEMS_PROMPT,
                      ITEMS_SCHEMA, MONEY_FIELDS, PARTY_KEYS, TEXT_FIELDS, clean_text, currency_code,
-                     currency_in_text, normalize, parse_date, to_number, to_rate)
+                     currency_in_text, language_code, normalize, parse_date, to_number, to_rate)
 from .storage import storage
 
 log = logging.getLogger("invoice.extract")
@@ -142,7 +142,7 @@ def _evidence(document: dict, index: dict, refs, original) -> list[dict]:
 
 def assemble(header: dict, items: list[dict], document: dict) -> tuple[dict, dict]:
     index = layout.blocks_by_id(document)
-    lang = clean_text(header.get("language"))
+    lang = language_code(header.get("language"))
     sources: dict[str, dict] = {}
 
     def field(path: str, f, kind: str):
