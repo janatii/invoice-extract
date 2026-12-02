@@ -16,7 +16,7 @@ from pathlib import Path
 
 import httpx
 from fastapi import Body, Depends, FastAPI, HTTPException, Request, Response
-from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 
 from . import config, db, plans, webhooks
@@ -417,8 +417,20 @@ async def api_proxy(path: str, request: Request, user: dict = Depends(require_us
 
 # ---------------------------------------------------------------- pages
 
-def _page(name: str) -> FileResponse:
-    return FileResponse(STATIC / name, headers={"Cache-Control": "no-cache"})
+_ASSET = re.compile(r"""(["'])(/static/[^"'?#]+\.(?:js|css))\1""")
+
+
+def _versioned(m: re.Match) -> str:
+    """/static/js/app.js -> /static/js/app.js?v=<mtime>: a new URL on each deploy, so CDN or browser
+    caches (Cloudflare ignores no-cache on .js/.css) never serve an old script with a new page."""
+    f = STATIC / m.group(2).removeprefix("/static/")
+    v = int(f.stat().st_mtime) if f.exists() else 0
+    return f"{m.group(1)}{m.group(2)}?v={v}{m.group(1)}"
+
+
+def _page(name: str) -> HTMLResponse:
+    html = _ASSET.sub(_versioned, (STATIC / name).read_text(encoding="utf-8"))
+    return HTMLResponse(html, headers={"Cache-Control": "no-cache"})
 
 
 @app.get("/")
