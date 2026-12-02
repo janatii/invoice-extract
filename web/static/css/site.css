@@ -71,6 +71,7 @@ section { scroll-margin-top: 80px; }
 .from { font-size: 15px; color: #435759; }
 .fine { font-size: 14px; color: var(--muted); margin-top: 6px !important; }
 .tiers { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; font-size: 13px; }
+.tiers.two { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 .tiers div, .tiers button { border: 1px solid #D4DFE0; border-radius: var(--radius-sm); padding: 10px; }
 .tiers button { font: inherit; text-align: left; background: var(--panel); color: var(--ink); cursor: pointer; min-height: 44px; }
 .tiers button:hover { border-color: var(--accent); }
