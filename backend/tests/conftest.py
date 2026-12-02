@@ -28,7 +28,7 @@ if os.getenv("TEST_PG"):
     _pg.psql("CREATE DATABASE invoices_test;")
     os.environ["DATABASE_URL"] = _pg.get_uri().rsplit("/", 1)[0] + "/invoices_test"
 
-# Keep .env values (Kafka address, keys...) from leaking into tests.
+# Keep .env values (database URL, keys...) from leaking into tests.
 import dotenv  # noqa: E402
 
 dotenv.load_dotenv = lambda *a, **k: False

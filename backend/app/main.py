@@ -1,4 +1,4 @@
-"""FastAPI app: upload -> stage 1 checks -> Kafka job -> workers run stages 2-5 -> PostgreSQL/SQLite.
+"""FastAPI app: upload -> stage 1 checks -> queued job (database) -> workers run stages 2-5 -> PostgreSQL/SQLite.
 
 Review flow: invoices that fail verification land in `needs_review`. Reviewers correct fields
 (each change is stored in `corrections`, model value next to the human value, for evaluation and
@@ -26,7 +26,7 @@ from fastapi import Body, FastAPI, File, Header, HTTPException, Query, Request, 
 from fastapi.responses import FileResponse, JSONResponse, Response
 from prometheus_client import make_asgi_app
 
-from . import config, db, ingest, kafka_queue, metrics, verification, webhooks
+from . import config, db, ingest, jobqueue, metrics, verification, webhooks
 from .schema import INVOICE_SCHEMA, diff, flatten, normalize
 from .storage import storage
 from .worker import WorkerPool
@@ -88,7 +88,7 @@ def _enqueue(jobs: dict[int, str]) -> None:
     """Queue jobs; record queue failures on the invoice so they don't sit in 'queued' forever."""
     if not jobs:
         return
-    for iid, err in kafka_queue.enqueue(jobs).items():
+    for iid, err in jobqueue.enqueue(jobs).items():
         if err:
             db.set_status(iid, "error", err)
 
@@ -283,8 +283,7 @@ def queue_status():
         "queued": counts.get("queued", 0),
         "processing": counts.get("processing", 0),
         "counts": counts,
-        "kafka": {"bootstrap": cfg["kafka_bootstrap_servers"], "topic": cfg["kafka_topic"],
-                  **kafka_queue.health()},
+        "queue": jobqueue.health(),
         "database": "postgresql" if db.PG else "sqlite",
     }
 

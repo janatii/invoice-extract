@@ -4,7 +4,7 @@ Two projects in one repository, each with its own Docker image, built together b
 
 | Project | What it is | Deploy alone? |
 |---|---|---|
-| `backend/` | The extraction engine described below: FastAPI API, Kafka workers, stages 1-5, review data. No users, plans or web pages. | Yes: on-premise API (`docker compose up -d backend`) |
+| `backend/` | The extraction engine described below: FastAPI API, queue workers, stages 1-5, review data. No users, plans or web pages. | Yes: on-premise API (`docker compose up -d backend`) |
 | `web/` | Paperlift: public site (FR), sign-up/login, accounts with a plan and an invoice counter, and the app UI (upload, review, history, account, admin). Calls the engine over HTTP. | Needs an engine at `BACKEND_URL` |
 
 **How they talk:** `web` forwards the browser's `/api/*` calls to the engine with `X-API-Key: $BACKEND_API_KEY`
@@ -52,7 +52,7 @@ to `ice` when loaded. The review UI uses the French labels (Raison sociale, Tota
 
 ```
  1 INGESTION        FastAPI upload · type from bytes · integrity · SHA-256 duplicates · metadata
-        │           → original stored (data/uploads), row queued, Kafka job with a processing id
+        │           → original stored (data/uploads), row queued (status=queued + processing id); a worker claims it
  2 PREPROCESSING    PyMuPDF, per page: digital → native text, word boxes, tables
         │           scanned → rendered at its own resolution (150-300 dpi) · quality + orientation
  3 UNDERSTANDING    scans/photos → PaddleOCR-VL 1.6 pipeline: blocks, reading order, tables, boxes
@@ -70,7 +70,7 @@ to `ice` when loaded. The review UI uses the French labels (Raison sociale, Tota
 
 | Piece | Host | Start |
 |---|---|---|
-| Web (site, accounts, UI) + engine (API, embedded workers) + PostgreSQL + Kafka | rpi5, Docker (one compose stack) | `docker compose up -d --build --remove-orphans` |
+| Web (site, accounts, UI) + engine (API, embedded workers) + PostgreSQL | rpi5, Docker (one compose stack) | `docker compose up -d --build --remove-orphans` |
 | Qwen3-VL-8B (stage 4) | PC, llama-server `:8083` (GGUF + mmproj, LAN, needs the API key) | GPU monitor → **Invoice** tab |
 | PaddleOCR-VL 1.6 (stage 3 recognition) | PC, llama-server `:8082` (local only) | GPU monitor → Invoice tab (or `.\start-paddleocr-vl.ps1`) |
 | OCR service (stage 3 layout + orchestration) | PC `:8091` (LAN) | GPU monitor → Invoice tab (or `.\start-ocr-service.ps1 -BindHost 0.0.0.0`) |
@@ -210,8 +210,8 @@ Engine API (`backend/`). With `BACKEND_API_KEY` set every `/api` call needs `X-A
 | DELETE | `/api/invoices/{id}` | record + file + corrections |
 | GET | `/api/invoices/{id}/image`, `/page/{n}` | original file, PNG page render |
 | GET | `/api/corrections[?invoice_id=]` | human corrections dataset |
-| GET | `/api/queue` | workers, status counts, Kafka health, database |
-| GET/PUT | `/api/settings` | config (keys masked; Kafka/database are env-only) |
+| GET | `/api/queue` | workers, status counts, queue health, database |
+| GET/PUT | `/api/settings` | config (keys masked; the database is env-only) |
 | GET | `/metrics` | Prometheus: jobs by outcome, job and per-stage durations, uploads, reviews |
 
 ## Tests
@@ -247,17 +247,18 @@ shipping mapping, skew, misread digits, stamps, and absent fields staying null.
 | `app/storage.py` | Original-file storage (local folder; MinIO/S3 would implement the same interface) |
 | `app/metrics.py` | Prometheus metrics |
 | `app/migrate_sqlite.py` | One-off SQLite → PostgreSQL copy |
-| `app/kafka_queue.py`, `app/worker.py` | Kafka producer and auto-scaling consumer pool |
-| `kafka/compose.yaml` | Old standalone broker; superseded by the `kafka` service in `compose.yaml` |
+| `app/jobqueue.py`, `app/worker.py` | Job queue in the database (SKIP LOCKED claims, heartbeats) and auto-scaling worker pool |
 | `ocr_service/server.py` | PaddleOCR-VL pipeline as an HTTP service (runs on the GPU PC) |
 
 ## Notes
 
-- Kafka stays the queue (instead of Redis/Celery), inside the compose stack (`kafka:9092`, no host port) and the uploads folder stays the file store
+- The queue is the `invoices` table itself (2026-12-02, replaced Kafka to save ~600 MB of RAM): workers claim the oldest
+  `queued` row with `FOR UPDATE SKIP LOCKED`; a running job sends a heartbeat every 10 s, and rows silent for 60 s go back
+  to the queue (error after 3 attempts). The uploads folder stays the file store
   (behind `storage.py`, so MinIO can be added if several machines need the files).
-- Delivery is at-least-once; workers commit the Kafka offset after saving, jobs are idempotent.
+- Delivery is at-least-once; jobs are idempotent, and a re-queued invoice gets a new processing id so stale runs stop.
 - API keys saved in the UI are stored in plain text in the database.
 - Logins, sessions (HttpOnly cookie, scrypt password hashes) and plans live in `web/`. The engine is
   only reachable on the compose network and checks `BACKEND_API_KEY`; the PC's model/OCR ports are still
-  open to the LAN. Kafka and PostgreSQL publish no host ports.
+  open to the LAN. PostgreSQL publishes no host port.
 - Engine file paths in the table above are relative to `backend/` (`app/...` = `backend/app/...`).

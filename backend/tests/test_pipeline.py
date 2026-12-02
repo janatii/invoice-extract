@@ -4,7 +4,7 @@ import copy
 import pytest
 from fastapi.testclient import TestClient
 
-from app import config, db, extraction, kafka_queue, main, providers, verification
+from app import config, db, extraction, jobqueue, main, providers, verification
 from fixtures import blurry_png, fake_model, invoice_pdf, scanned_pdf
 
 
@@ -17,12 +17,12 @@ def model(monkeypatch):
 
 @pytest.fixture
 def client(monkeypatch, clean_db, model):
-    """API client whose 'Kafka' runs each job synchronously."""
+    """API client whose queue runs each job synchronously."""
     def enqueue(jobs):
         for iid, job in jobs.items():
             extraction.process_invoice(iid, job)
         return {iid: None for iid in jobs}
-    monkeypatch.setattr(kafka_queue, "enqueue", enqueue)
+    monkeypatch.setattr(jobqueue, "enqueue", enqueue)
     with TestClient(main.app) as c:
         yield c
 

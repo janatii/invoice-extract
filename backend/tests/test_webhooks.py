@@ -7,7 +7,7 @@ import httpx
 import pytest
 from fastapi.testclient import TestClient
 
-from app import config, extraction, kafka_queue, main, providers, webhooks
+from app import config, extraction, jobqueue, main, providers, webhooks
 from fixtures import fake_model, invoice_pdf
 
 
@@ -33,7 +33,7 @@ def client(monkeypatch, clean_db, sent):
         for iid, job in jobs.items():
             extraction.process_invoice(iid, job)
         return {iid: None for iid in jobs}
-    monkeypatch.setattr(kafka_queue, "enqueue", enqueue)
+    monkeypatch.setattr(jobqueue, "enqueue", enqueue)
     config.update({"webhook_url": "http://receiver.test/hook", "webhook_secret": "whsec"})
     with TestClient(main.app) as c:
         yield c

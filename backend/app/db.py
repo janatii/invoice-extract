@@ -11,7 +11,7 @@ import sqlite3
 import threading
 import uuid
 from contextlib import contextmanager
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 DATA_DIR = Path(os.getenv("DATA_DIR") or Path(__file__).resolve().parent.parent / "data")
@@ -43,6 +43,8 @@ _COLUMNS = {
     # auto | always | never, chosen by the caller at upload (app/webhooks.py); NULL = the setting
     "review_policy": "TEXT",
     "webhook_sent_at": "TEXT", "webhook_error": "TEXT",
+    # Last sign of life of the worker running this job (app/jobqueue.py)
+    "heartbeat_at": "TEXT",
 }
 
 _SCHEMA = """
@@ -279,6 +281,41 @@ def claim(invoice_id: int, job: str | None) -> bool:
             cur = c.execute("UPDATE invoices SET status='processing', stage='ingestion', attempts=attempts+1, "
                             "updated_at=? WHERE id=?", (now(), invoice_id))
         return cur.rowcount == 1
+
+
+def take_next_job() -> tuple[int, str | None] | None:
+    """Claim the oldest queued invoice (status -> processing). None when the queue is empty."""
+    lock = " FOR UPDATE SKIP LOCKED" if PG else ""
+    ts = now()
+    with conn() as c:
+        r = c.one("UPDATE invoices SET status='processing', stage='ingestion', attempts=attempts+1, "
+                  "heartbeat_at=?, updated_at=? WHERE id = (SELECT id FROM invoices WHERE status='queued' "
+                  f"ORDER BY updated_at, id LIMIT 1{lock}) RETURNING id, job_id", (ts, ts))
+    return (int(r["id"]), r["job_id"]) if r else None
+
+
+def job_heartbeat(invoice_id: int, job: str | None) -> None:
+    with conn() as c:
+        if job:
+            c.execute("UPDATE invoices SET heartbeat_at=? WHERE id=? AND status='processing' AND job_id=?",
+                      (now(), invoice_id, job))
+        else:
+            c.execute("UPDATE invoices SET heartbeat_at=? WHERE id=? AND status='processing'", (now(), invoice_id))
+
+
+def requeue_stale_jobs(stale_seconds: int, max_attempts: int) -> tuple[int, int]:
+    """Jobs whose worker stopped sending heartbeats: back to the queue, or error after max_attempts."""
+    cutoff = (datetime.now(timezone.utc) - timedelta(seconds=stale_seconds)).isoformat(timespec="seconds")
+    ts = now()
+    stale = "status='processing' AND (heartbeat_at IS NULL OR heartbeat_at < ?)"
+    with conn() as c:
+        failed = c.execute(f"UPDATE invoices SET status='error', stage=NULL, error=?, updated_at=? "
+                           f"WHERE {stale} AND attempts >= ?",
+                           (f"The worker stopped {max_attempts} times while processing this file",
+                            ts, cutoff, max_attempts)).rowcount
+        requeued = c.execute(f"UPDATE invoices SET status='queued', stage=NULL, updated_at=? WHERE {stale}",
+                             (ts, cutoff)).rowcount
+    return requeued, failed
 
 
 def set_stage(invoice_id: int, stage: str) -> None:

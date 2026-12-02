@@ -784,8 +784,7 @@ async function refreshQueue() {
     const q = await api("/api/queue");
     $("#queue-info").innerHTML =
       `${q.workers} worker${q.workers > 1 ? "s" : ""} · ${q.pool ? q.pool.busy : q.processing} en cours · ${q.queued} en attente<br>` +
-      `Kafka <code>${esc(q.kafka.bootstrap)}</code>, topic <code>${esc(q.kafka.topic)}</code>` +
-      (q.kafka.ok ? `, ${q.kafka.partitions} partitions` : ` · <span style="color:var(--err)">${esc(q.kafka.error)}</span>`) +
+      (q.queue && !q.queue.ok ? `File d'attente : <span style="color:var(--err)">${esc(q.queue.error)}</span><br>` : "") +
       `<br>Base de données du moteur : ${esc(q.database)}` +
       `<br>Workers intégrés : ${q.embedded ? `${q.pool?.running ?? 0} actifs` : "désactivés (lancer <code>python -m app.worker</code>)"}` +
       (q.pool?.error ? `<br><span style="color:var(--err)">${esc(q.pool.error)}</span>` : "");

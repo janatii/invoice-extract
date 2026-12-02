@@ -9,7 +9,7 @@ load_dotenv()
 
 SECRET_KEYS = {"anthropic_api_key", "openai_api_key", "webhook_secret"}
 # Infrastructure settings: environment only, not editable from the UI.
-ENV_ONLY = {"kafka_bootstrap_servers", "kafka_topic", "kafka_group"}
+ENV_ONLY: set[str] = set()
 EMBEDDED_WORKERS = os.getenv("EMBEDDED_WORKERS", "true").lower() in ("1", "true", "yes")
 
 # key -> (env var, default)
@@ -31,11 +31,10 @@ FIELDS = {
     "ocr_service_url":        ("OCR_SERVICE_URL", "http://localhost:8091"),   # ocr_service/ (PaddleOCR-VL pipeline)
     "ocr_vl_base_url":        ("OCR_VL_BASE_URL", "http://localhost:8082/v1"),  # PaddleOCR-VL llama-server (text only)
     "ocr_vl_model":           ("OCR_VL_MODEL", "PaddleOCR-VL-1.6"),
-    # Queue (Kafka) and parallelism
+    # Queue (database) and parallelism
     "workers":                 ("EXTRACT_WORKERS", "1"),       # max extractions running at once
-    "kafka_bootstrap_servers": ("KAFKA_BOOTSTRAP_SERVERS", "localhost:9092"),
-    "kafka_topic":             ("KAFKA_TOPIC", "invoice-extract"),
-    "kafka_group":             ("KAFKA_GROUP", "invoice-extract-workers"),
+    "orchestrator":            ("EXTRACT_ORCHESTRATOR", "langgraph"),  # langgraph (parallel passes) | sequential
+    "extract_parallel":        ("EXTRACT_PARALLEL", "4"),      # max model calls at once per invoice (langgraph)
     # Stages 1-2: ingestion and preprocessing
     "max_image_side":         ("MAX_IMAGE_SIDE", "2000"),
     "pdf_dpi":                ("PDF_DPI", "200"),            # fallback render DPI; scans use their own resolution (150-300)

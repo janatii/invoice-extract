@@ -2,7 +2,7 @@
 import pytest
 from fastapi.testclient import TestClient
 
-from app import extraction, kafka_queue, main, providers
+from app import extraction, jobqueue, main, providers
 from fixtures import fake_model, invoice_pdf
 
 
@@ -14,7 +14,7 @@ def client(monkeypatch, clean_db):
         for iid, job in jobs.items():
             extraction.process_invoice(iid, job)
         return {iid: None for iid in jobs}
-    monkeypatch.setattr(kafka_queue, "enqueue", enqueue)
+    monkeypatch.setattr(jobqueue, "enqueue", enqueue)
     with TestClient(main.app) as c:
         yield c
 

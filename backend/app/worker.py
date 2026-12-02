@@ -1,28 +1,28 @@
-"""Extraction workers: Kafka consumers that each run one extraction at a time.
+"""Extraction workers: threads that take jobs from the database queue (app/jobqueue.py), one at a time.
 
-Runs inside the web app (EMBEDDED_WORKERS=true, the default) or standalone, also on another machine:
+Runs inside the web app (EMBEDDED_WORKERS=true, the default) or standalone, also on another machine
+pointed at the same PostgreSQL:
 
     python -m app.worker              # worker count from Settings / EXTRACT_WORKERS
     python -m app.worker --workers 4  # fixed count
 
 The pool re-reads the worker count every few seconds and scales up/down, so changing it in the
-Settings page takes effect without a restart.
+Settings page takes effect without a restart. EXTRACT_WORKERS is per process: with standalone
+workers the total is the sum over processes.
 """
 import argparse
-import json
 import logging
 import os
 import signal
 import threading
 import time
 
-from confluent_kafka import Consumer, KafkaError, KafkaException
-
-from . import config, db, kafka_queue
+from . import config, db, jobqueue
 from .extraction import process_invoice
 
 log = logging.getLogger("invoice.worker")
 MAX_WORKERS = 32
+IDLE_POLL = 2.0   # seconds between queue checks when idle (uploads in this process wake workers at once)
 
 
 class Worker(threading.Thread):
@@ -33,52 +33,39 @@ class Worker(threading.Thread):
         self.busy_with: int | None = None
 
     def run(self):
-        cfg = config.load()
-        timeout_s = int(cfg.get("request_timeout") or 300)
-        consumer = Consumer({
-            **kafka_queue.kafka_conf(),
-            "group.id": kafka_queue.group(),
-            "client.id": self.name,
-            "enable.auto.commit": False,               # commit only after the job is done
-            "auto.offset.reset": "earliest",
-            "partition.assignment.strategy": "cooperative-sticky",
-            # Crashed workers leave the group after 15 s (heartbeats run in the background, so long
-            # jobs are unaffected); pick up partitions added on scale-up within 10 s.
-            "session.timeout.ms": 15000,
-            "heartbeat.interval.ms": 3000,
-            "topic.metadata.refresh.interval.ms": 10000,
-            # A job may take up to request_timeout; give the consumer room before Kafka evicts it.
-            "max.poll.interval.ms": max(300_000, (timeout_s + 120) * 1000),
-        })
-        consumer.subscribe([kafka_queue.topic()])
         log.info("%s started", self.name)
-        try:
-            while not self.stop_event.is_set():
-                msg = consumer.poll(1.0)
-                if msg is None:
-                    continue
-                if msg.error():
-                    if msg.error().code() != KafkaError._PARTITION_EOF:
-                        log.warning("%s: %s", self.name, msg.error())
-                    continue
-                try:
-                    job = json.loads(msg.value())
-                    self.busy_with = int(job["invoice_id"])
-                    log.info("%s: invoice %s (partition %d, offset %d)", self.name, self.busy_with,
-                             msg.partition(), msg.offset())
-                    process_invoice(self.busy_with, job.get("job_id"))
-                except Exception:
-                    log.exception("%s: job failed: %r", self.name, msg.value())
-                finally:
-                    self.busy_with = None
-                try:
-                    consumer.commit(message=msg, asynchronous=False)
-                except KafkaException as e:
-                    # Partition was reassigned mid-job; the new owner will redo it (jobs are idempotent).
-                    log.warning("%s: commit failed: %s", self.name, e)
-        finally:
-            consumer.close()
-            log.info("%s stopped", self.name)
+        while not self.stop_event.is_set():
+            try:
+                job = jobqueue.dequeue()
+            except Exception as e:  # database down: wait and retry
+                log.warning("%s: queue unavailable: %s", self.name, e)
+                self.stop_event.wait(5)
+                continue
+            if job is None:
+                jobqueue.wait(IDLE_POLL)
+                continue
+            invoice_id, job_id = job
+            self.busy_with = invoice_id
+            beat_stop = threading.Event()
+            beat = threading.Thread(target=self._beat, args=(invoice_id, job_id, beat_stop), daemon=True)
+            beat.start()
+            try:
+                log.info("%s: invoice %s", self.name, invoice_id)
+                process_invoice(invoice_id, job_id, claimed=True)
+            except Exception:
+                log.exception("%s: invoice %s failed", self.name, invoice_id)
+            finally:
+                beat_stop.set()
+                self.busy_with = None
+        log.info("%s stopped", self.name)
+
+    @staticmethod
+    def _beat(invoice_id: int, job_id: str | None, stop: threading.Event):
+        while not stop.wait(jobqueue.HEARTBEAT):
+            try:
+                jobqueue.heartbeat(invoice_id, job_id)
+            except Exception as e:
+                log.warning("heartbeat for invoice %s failed: %s", invoice_id, e)
 
 
 class WorkerPool:
@@ -100,9 +87,8 @@ class WorkerPool:
     def _supervise(self):
         while not self.stop_event.is_set():
             try:
-                n = self.desired()
-                kafka_queue.ensure_topic(n)
-                self.resize(n)
+                self.resize(self.desired())
+                jobqueue.requeue_stale()
                 self.last_error = None
             except Exception as e:
                 if self.last_error != str(e):
@@ -128,7 +114,7 @@ class WorkerPool:
         deadline = time.monotonic() + timeout
         for w in self.workers:
             w.join(max(0.0, deadline - time.monotonic()))
-        # Workers still mid-job are daemon threads; their uncommitted jobs get redelivered.
+        # Workers still mid-job are daemon threads; their rows stop getting heartbeats and are re-queued.
 
     def status(self) -> dict:
         alive = [w for w in self.workers if w.is_alive()]

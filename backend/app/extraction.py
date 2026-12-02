@@ -1,4 +1,4 @@
-"""Runs one invoice through stages 2-5 (called by the Kafka workers).
+"""Runs one invoice through stages 2-5 (called by the queue workers).
 
     ingestion check -> preprocessing (documents.py) -> document understanding (layout.py)
     -> extraction, two passes (header/totals, then line items in page-aware chunks)
@@ -66,40 +66,58 @@ def _chunks(document: dict) -> list[list[int]]:
     return groups
 
 
-def extract(pages: list[Page], document: dict, cfg: dict) -> tuple[dict, list[dict], list[Result]]:
+def header_pass(pages: list[Page], document: dict, cfg: dict) -> Result:
+    """Pass 1: header and totals. Header fields sit on the first page, totals on the last."""
     budget = int(cfg.get("max_images_per_request") or 4)
     max_tokens = int(cfg.get("openai_max_tokens") or 8192)
     numbers = [p.number for p in pages]
-    calls: list[Result] = []
-
-    # Pass 1: header and totals. Header fields sit on the first page, totals on the last.
     head_pages = numbers if len(layout.prompt_text(document)) <= HEADER_TEXT_LIMIT else sorted({numbers[0], numbers[-1]})
     img_pages = sorted({numbers[0], numbers[-1]}) + [n for n in numbers if n not in (numbers[0], numbers[-1])]
     parts = _page_images(pages, img_pages, cfg, budget)
     parts.append(text_part("DOCUMENT\n" + layout.prompt_text(document, head_pages)))
-    res = _call(cfg, parts, HEADER_PROMPT, HEADER_SCHEMA, "invoice_header",
-                "Extract the invoice header, parties, tax summary and totals.", min(max_tokens, 6144))
-    calls.append(res)
-    header = res.data
+    return _call(cfg, parts, HEADER_PROMPT, HEADER_SCHEMA, "invoice_header",
+                 "Extract the invoice header, parties, tax summary and totals.", min(max_tokens, 6144))
 
-    # Pass 2: line items, page-aware chunks merged in order.
+
+def items_pass(pages: list[Page], document: dict, cfg: dict, group: list[int], i: int, total: int) -> Result:
+    """Pass 2: line items of one page-aware chunk."""
+    budget = int(cfg.get("max_images_per_request") or 4)
+    max_tokens = int(cfg.get("openai_max_tokens") or 8192)
+    parts = _page_images(pages, group, cfg, budget)
+    parts.append(text_part("DOCUMENT\n" + layout.prompt_text(document, group)))
+    scope = (f"Extract the line items on page(s) {', '.join(map(str, group))} only "
+             f"(part {i} of {total} of the document)." if total > 1 else "Extract all line items.")
+    try:
+        return _call(cfg, parts, ITEMS_PROMPT, ITEMS_SCHEMA, "invoice_line_items", scope, max_tokens)
+    except ExtractionError as e:
+        raise ExtractionError(f"Line items, pages {group[0]}-{group[-1]}: {e}", raw=e.raw)
+
+
+def merge_items(chunks: list[Result]) -> list[dict]:
+    """Chunk results in page order; drops a row repeated at a chunk boundary."""
     items: list[dict] = []
-    groups = _chunks(document)
-    for i, group in enumerate(groups, 1):
-        parts = _page_images(pages, group, cfg, budget)
-        parts.append(text_part("DOCUMENT\n" + layout.prompt_text(document, group)))
-        scope = (f"Extract the line items on page(s) {', '.join(map(str, group))} only "
-                 f"(part {i} of {len(groups)} of the document)." if len(groups) > 1 else "Extract all line items.")
-        try:
-            r = _call(cfg, parts, ITEMS_PROMPT, ITEMS_SCHEMA, "invoice_line_items", scope, max_tokens)
-        except ExtractionError as e:
-            raise ExtractionError(f"Line items, pages {group[0]}-{group[-1]}: {e}", raw=e.raw)
-        calls.append(r)
+    for r in chunks:
         got = [it for it in (r.data.get("line_items") or []) if isinstance(it, dict)]
         if items and got and _item_key(items[-1]) == _item_key(got[0]):
-            got = got[1:]  # row repeated at a chunk boundary
+            got = got[1:]
         items.extend(got)
-    return header, items, calls
+    return items
+
+
+def extract(pages: list[Page], document: dict, cfg: dict) -> tuple[dict, list[dict], list[Result]]:
+    """Both model passes. LangGraph runs them in parallel; EXTRACT_ORCHESTRATOR=sequential (or no
+    langgraph installed) runs them one after the other."""
+    if (cfg.get("orchestrator") or "langgraph") == "langgraph":
+        try:
+            from . import graph
+        except ImportError:
+            log.warning("langgraph not installed: sequential extraction")
+        else:
+            return graph.extract(pages, document, cfg)
+    header = header_pass(pages, document, cfg)
+    groups = _chunks(document)
+    chunks = [items_pass(pages, document, cfg, g, i, len(groups)) for i, g in enumerate(groups, 1)]
+    return header.data, merge_items(chunks), [header] + chunks
 
 
 def _item_key(it: dict) -> tuple:
@@ -263,8 +281,9 @@ def _ingest_warnings(invoice: dict) -> list[dict]:
     return []
 
 
-def process_invoice(invoice_id: int, job_id: str | None = None) -> dict | None:
-    if not db.claim(invoice_id, job_id):
+def process_invoice(invoice_id: int, job_id: str | None = None, claimed: bool = False) -> dict | None:
+    """claimed=True: the queue already marked the row as processing (db.take_next_job)."""
+    if not claimed and not db.claim(invoice_id, job_id):
         log.info("invoice %s: stale or deleted job %s, skipped", invoice_id, job_id)
         return None
     inv = db.get_invoice(invoice_id)
