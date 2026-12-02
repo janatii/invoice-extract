@@ -248,6 +248,8 @@ def _arithmetic(r: _Report, d: dict, sources: dict, text: str):
         q, p, a = _num(it.get("quantity")), _num(it.get("unit_price")), _num(it.get("amount"))
         if None in (q, p, a):
             continue
+        if a < 0 <= q * p:   # credit note: "2 x 1 490,00 = -2 980,00"
+            a = -a
         dsc, rate = _num(it.get("discount")), _num(it.get("tax_rate"))
         dsc = abs(dsc) if dsc else dsc   # "−€50.00" and "50.00" are the same line discount
         pct = (sources.get(f"line_items[{i}]") or {}).get("discount_percent")

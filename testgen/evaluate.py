@@ -45,7 +45,7 @@ def score(t: dict, d: dict, v: dict) -> list[tuple[str, bool, object, object]]:
         out.append((name, bool(ok), exp, got))
 
     for k in ("invoice_number", "invoice_date", "currency", "document_type"):
-        add(k, _norm(t[k]) == _norm(d.get(k)), t[k], d.get(k))
+        add(k, _norm(t[k]) == _norm(d.get(k)), t[k], d.get(k))   # None expected: must come back empty
     if t.get("due_date"):
         add("due_date", t["due_date"] == d.get("due_date"), t["due_date"], d.get("due_date"))
     if t.get("purchase_order"):

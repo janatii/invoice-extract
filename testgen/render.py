@@ -66,6 +66,13 @@ AR = dict(invoice="فاتورة", client="الزبون", date="التاريخ", 
 PALETTES = [("#1f3a5f", "#e8eef6"), ("#6b2d5c", "#f5e9f2"), ("#0f5132", "#e6f2ec"), ("#7a3e00", "#fbefe3")]
 
 
+def fmt_rate(r: float, spec: Spec) -> str:
+    """20 -> "20", 8.25 -> "8,25" / "8.25", 5.5 -> "5,5": every printed digit kept."""
+    if float(r).is_integer():
+        return str(int(r))
+    return fmt_num(r, spec.numfmt, 2).rstrip("0")
+
+
 def esc(s) -> str:
     return html.escape(str(s)) if s is not None else ""
 
@@ -114,7 +121,7 @@ def _item_row(x, spec, cols, zebra=False) -> str:
     desc = esc(ln.desc) + (f"<br><span class='sub'>{esc(ln.desc2)}</span>" if ln.desc2 else "")
     cells = {"ref": esc(ln.ref or ""), "desc": desc, "qty": fmt_qty(ln.qty, spec), "unit": esc(ln.unit or ""),
              "pu": fmt_money(ln.price, spec), "disc": f"{fmt_num(ln.disc_pct, spec.numfmt, 0)} %" if ln.disc_pct else "",
-             "vat": f"{fmt_num(ln.rate, spec.numfmt, 0 if float(ln.rate).is_integer() else 1)}%",
+             "vat": f"{fmt_rate(ln.rate, spec)}%",
              "ht": fmt_money(x["amount"], spec),
              "ttc": fmt_money(x["amount"] * (1 + ln.rate / 100), spec),
              "qtypu": f"{fmt_qty(ln.qty, spec)} {fmt_num(ln.price, spec.numfmt)}"}
@@ -131,7 +138,7 @@ def _totals_rows(spec, lab, c) -> list[tuple[str, str]]:
         rows.append((lab["ship"], lab["free"] if spec.shipping == 0 else fmt_money(spec.shipping, spec)))
     if c["taxes"]:
         for t in c["taxes"]:
-            rate = fmt_num(t["rate"], spec.numfmt, 0 if float(t["rate"]).is_integer() else 1)
+            rate = fmt_rate(t["rate"], spec)
             rows.append((f"{lab['vat']} {rate}%", fmt_money(t["amount"] * spec.sign, spec)))
     elif spec.vat_note:
         rows.append((lab["vat"], fmt_money(0, spec)))

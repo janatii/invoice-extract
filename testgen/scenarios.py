@@ -245,7 +245,7 @@ def s28():
     v = ma_vendor()
     v.ice = v.ice[:-1]
     return Spec("28_invalid_ice", "Vendor ICE with 14 digits instead of 15", number="FA-2026-0028", vendor=v,
-                customer=ma_client(), lines=list(IT[:1]), expect_issues=["tax_id_format"])
+                customer=ma_client(), lines=list(IT[:1]), expect_issues=["ice_moved"])
 
 
 def s29():

@@ -118,6 +118,19 @@ def _join_split_numbers(t, raw: list[list], words: list) -> list[list]:
     return out
 
 
+def _upright_unrotated(page: pymupdf.Page) -> bool:
+    """Most text lines run left to right in the page's unrotated coordinate system."""
+    upright = other = 0
+    for b in page.get_text("dict").get("blocks", []):
+        for line in b.get("lines", []):
+            n = sum(len(s.get("text", "")) for s in line.get("spans", []))
+            if tuple(round(x) for x in line.get("dir", (1, 0))) == (1, 0):
+                upright += n
+            else:
+                other += n
+    return upright > other
+
+
 def native_layout(page: pymupdf.Page, number: int) -> dict:
     w, h = page.rect.width, page.rect.height
     rot = page.rotation_matrix  # text coordinates are unrotated; bring them into the displayed page
@@ -139,7 +152,7 @@ def native_layout(page: pymupdf.Page, number: int) -> dict:
         pairs = [(r, rb) for r, rb in pairs if any(r)]  # drop empty rows, keeping boxes aligned
         if len(pairs) < 2:
             continue
-        tables.append({"id": f"p{number}-t{i}", "type": "table", "bbox": box(t.bbox),
+        tables.append({"id": f"p{number}-t{i}", "type": "table", "bbox": box(t.bbox), "_raw": tuple(t.bbox),
                        "rows": [r for r, _ in pairs],
                        "row_bboxes": [box(rb) if rb else None for _, rb in pairs]})
 
@@ -152,9 +165,18 @@ def native_layout(page: pymupdf.Page, number: int) -> dict:
         bb = box((x0, y0, x1, y1))
         if any(_inside(bb, t["bbox"]) for t in tables):
             continue  # already represented as table cells
-        blocks.append({"bno": bno, "type": "text", "bbox": bb, "text": text})
+        blocks.append({"bno": bno, "type": "text", "bbox": bb, "text": text, "_raw": (x0, y0, x1, y1)})
 
-    ordered = sorted(blocks + tables, key=lambda b: (round(b["bbox"][1], 2), b["bbox"][0]))
+    # Reading order: top to bottom where the text is upright. A page with /Rotate whose text runs
+    # left to right in its own coordinates (rotated for display only) is read in those coordinates,
+    # otherwise its rows come out bottom-up.
+    if page.rotation and _upright_unrotated(page):
+        key = lambda b: (round(b["_raw"][1] / h, 3), b["_raw"][0])   # noqa: E731
+    else:
+        key = lambda b: (round(b["bbox"][1], 2), b["bbox"][0])        # noqa: E731
+    ordered = sorted(blocks + tables, key=key)
+    for b in ordered:
+        b.pop("_raw", None)
     bno_to_id, n = {}, 0
     for order, b in enumerate(ordered, 1):
         b["order"] = order

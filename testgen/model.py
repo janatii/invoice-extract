@@ -134,16 +134,34 @@ def truth(spec: Spec) -> dict:
         return {"name": name or None, "ice": p.ice, "if_number": p.if_number, "rc": p.rc, "patente": p.patente,
                 "cnss": p.cnss, "tax_id": p.tax_id, "vat_number": p.vat_number}
 
+    vendor, customer = party(spec.vendor), party(spec.customer)
+    number, issued, po = spec.number, spec.issued.isoformat(), spec.po
+    subtotal = c["subtotal"]
+    # Only what the layout actually prints can be expected back.
+    if spec.layout == "text":
+        vendor = {**{k: None for k in vendor}, "name": vendor["name"], "ice": vendor["ice"], "if_number": vendor["if_number"]}
+        customer = {**{k: None for k in customer}, "name": customer["name"], "ice": customer["ice"]}
+    elif spec.layout == "receipt":
+        vendor = {**{k: None for k in vendor}, "name": vendor["name"].upper(), "ice": vendor["ice"]}
+        customer = {k: None for k in customer}
+        subtotal = None          # a ticket prints the TTC total and "dont TVA" only
+    elif spec.layout == "template":
+        vendor = {k: None for k in vendor}
+        customer = {k: None for k in customer}
+        number = issued = po = None
+    if spec.vendor and spec.vendor.ice and len(spec.vendor.ice) != 15:
+        vendor = {**vendor, "ice": None, "tax_id": spec.vendor.ice}   # engine keeps it as tax id (ice_moved)
+
     return {
         "document_type": {"invoice": "invoice", "credit_note": "credit_note", "quote": "quote",
                           "receipt": "receipt"}[spec.doc_type],
-        "invoice_number": spec.number, "invoice_date": spec.issued.isoformat(),
-        "due_date": spec.due.isoformat() if spec.due else None, "purchase_order": spec.po,
+        "invoice_number": number, "invoice_date": issued,
+        "due_date": spec.due.isoformat() if spec.due else None, "purchase_order": po,
         "currency": spec.currency, "language": spec.lang.split("-")[-1] if spec.lang != "ar-fr" else "fr",
-        "vendor": party(spec.vendor), "customer": party(spec.customer),
+        "vendor": vendor, "customer": customer,
         "line_items": [{"reference": x["line"].ref, "quantity": x["line"].qty * (1 if s > 0 else 1),
                         "unit_price": x["line"].price, "amount": x["amount"]} for x in c["lines"]],
-        "subtotal": c["subtotal"], "discount": c["discount"],
+        "subtotal": subtotal, "discount": c["discount"],
         "shipping": spec.shipping if spec.shipping is not None else None,
         "taxes": taxes, "total": spec.total_override if spec.total_override is not None else c["total"],
         "withholding_tax": c["withholding"], "amount_paid": c["deposit"], "amount_due": c["due"],

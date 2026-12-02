@@ -471,11 +471,24 @@ def fix_stamps(data: dict, sources: dict, document: dict) -> list[dict]:
 
 # ---------------------------------------------------------------- identifiers
 
+_ID_LABEL = re.compile(r"^\s*(?:siret|siren|rcs|ice|i\.?f\.?|r\.?c\.?|patente|cnss|ein|tin|vat(?:\s+(?:no|number))?|"
+                       r"n°\s*tva|tva|company\s+no\.?|reg(?:istration)?\.?\s*no\.?|ust-?id(?:nr)?\.?|nif|cif)"
+                       r"\s*[:.#n°]*\s+(?=\S*\d)", re.I)
+
+
 def fix_ids(data: dict, sources: dict) -> list[dict]:
     """An 'ICE' that isn't 15 digits (a US EIN, a SIREN...) goes to tax_id when that is empty."""
     issues = []
     for party in ("vendor", "customer"):
         p = data.get(party) or {}
+        for k in ("ice", "if_number", "rc", "patente", "cnss", "tax_id", "vat_number"):
+            v = p.get(k)
+            if isinstance(v, str):
+                cleaned = _ID_LABEL.sub("", v).strip()
+                if cleaned and cleaned != v.strip():
+                    p[k] = cleaned
+                    if f"{party}.{k}" in sources:
+                        sources[f"{party}.{k}"]["normalized_value"] = cleaned
         ice = p.get("ice")
         if ice and len(re.sub(r"\D", "", ice)) != 15 and not p.get("tax_id"):
             p["tax_id"], p["ice"] = ice, None
@@ -518,11 +531,21 @@ def drop_unsupported(data: dict, sources: dict, document: dict) -> list[dict]:
              "message": "Not printed on the document, cleared (originals kept in sources): " + ", ".join(dropped)}]
 
 
+def _printed(src: dict | None) -> bool:
+    return bool(src and src.get("evidence"))
+
+
 def infer_tax_bases(data: dict, sources: dict) -> list[dict]:
-    """Missing base of a rated tax line: amount / rate (TVA 20 % of 5 540 -> base 27 700)."""
+    """Missing base of a rated tax line: amount / rate (TVA 20 % of 5 540 -> base 27 700). A base the
+    model filled in that isn't printed anywhere and doesn't match the amount (often the subtotal before
+    a global discount, or a TTC total) is replaced the same way."""
     filled = []
     for i, t in enumerate(data.get("taxes") or []):
-        rate, amount = t.get("rate"), t.get("amount")
+        rate, amount, base = t.get("rate"), t.get("amount"), t.get("base")
+        if (isinstance(base, (int, float)) and isinstance(rate, (int, float)) and rate > 0
+                and isinstance(amount, (int, float)) and not _printed(sources.get(f"taxes[{i}].base"))
+                and abs(base * rate / 100 - amount) > max(0.02, abs(amount) * 0.002)):
+            t["base"] = None
         if t.get("base") is None and isinstance(rate, (int, float)) and rate > 0 and isinstance(amount, (int, float)):
             t["base"] = round(abs(amount) * 100 / rate, 2)
             sources[f"taxes[{i}].base"] = {"original_value": None, "normalized_value": t["base"], "evidence": [],
@@ -532,6 +555,23 @@ def infer_tax_bases(data: dict, sources: dict) -> list[dict]:
         return []
     return [{"code": "tax_base_inferred", "severity": "info", "fields": filled,
              "message": "Tax base not printed; computed as amount / rate"}]
+
+
+def fix_ttc_subtotal(data: dict, sources: dict) -> list[dict]:
+    """Receipts print only the TTC total and "dont TVA" lines: a subtotal equal to the total while taxes
+    are listed is the TTC amount, so the HT subtotal is total - taxes."""
+    sub, total = data.get("subtotal"), data.get("total")
+    vat = sum(t.get("amount") or 0 for t in data.get("taxes") or [])
+    if (isinstance(sub, (int, float)) and isinstance(total, (int, float)) and vat > 0 and abs(sub - total) < 0.01
+            and not data.get("shipping") and not data.get("discount")):
+        data["subtotal"] = round(total - vat, 2)
+        if "subtotal" in sources:
+            sources["subtotal"]["normalized_value"] = data["subtotal"]
+            sources["subtotal"].setdefault("repairs", []).append("TTC amount; subtotal = total - VAT")
+        return [{"code": "subtotal_was_ttc", "severity": "info", "fields": ["subtotal"],
+                 "message": f"Subtotal {sub:g} equals the total incl. VAT (taxes included, 'dont TVA'); "
+                            f"HT subtotal set to {data['subtotal']:g}"}]
+    return []
 
 
 # ---------------------------------------------------------------- entry point
@@ -544,6 +584,7 @@ def apply(data: dict, sources: dict, document: dict, lang: str | None = None) ->
     issues += clean_taxes(data, sources)
     issues += stamp_duty_from_text(data, sources, document, lang)
     issues += infer_tax_bases(data, sources)
+    issues += fix_ttc_subtotal(data, sources)
     issues += fix_discount_sign(data, sources)
     issues += fix_shipping(data, sources, document, lang)
     issues += fix_stamps(data, sources, document)
