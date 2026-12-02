@@ -50,3 +50,13 @@ def test_stamp_duty_recovered_from_totals_table():
     assert data["taxes"][1] == {"label": "Droit de Timbre Fiscal (0,25%)", "rate": 0.25, "base": None, "amount": 59.15}
     assert issues[0]["code"] == "stamp_duty_from_text" and sources["taxes[1].amount"]["evidence"][0]["row"] == 2
     assert repair.stamp_duty_from_text(data, sources, doc, "fr") == []   # already there: not added twice
+
+
+def test_clipped_first_letters_are_restored():
+    # cell box starts at x=56, text at x=51: extraction gives "ociété" / "uartier"
+    t = _table([(56, 300)])
+    t.rows = [NS(cells=[(56, 170, 300, 230)])]
+    words = [_word("Société", 51, 90, 173), _word("Marocaine", 93, 140, 173),
+             _word("Quartier", 51, 92, 188), _word("Sidi", 95, 115, 188)]
+    out = layout._restore_clipped_words(t, [["ociété Marocaine\nuartier Sidi"]], words)
+    assert out == [["Société Marocaine\nQuartier Sidi"]]

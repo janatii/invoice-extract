@@ -47,6 +47,42 @@ _HEAD_DIGITS = re.compile(r"-?\d{1,3}")
 _TAIL_DIGITS = re.compile(r"\d{3}(?:[ .\u202f\u00a0]\d{3})*(?:[.,]\d{1,2})?(?!\d)")
 
 
+def _restore_clipped_words(t, raw: list[list], words: list) -> list[list]:
+    """Table detection can put a cell edge a few points inside the text ("ociété" for "Société" when the
+    box starts at x=56 and the text at x=51): a word crossing the cell's left or right edge is put back
+    whole, from the page's own word list."""
+    rows = getattr(t, "rows", None) or []
+    if len(rows) != len(raw):
+        return raw
+    out = []
+    for row, trow in zip(raw, rows):
+        row = list(row)
+        cells = list(getattr(trow, "cells", None) or [])
+        for c, cell in enumerate(cells[:len(row)]):
+            if not cell or not row[c]:
+                continue
+            r = pymupdf.Rect(cell)
+            lines = row[c].split("\n")
+            for w in words:
+                wr = pymupdf.Rect(w[:4])
+                if not wr.intersects(r) or not (wr.x0 < r.x0 - 0.5 or wr.x1 > r.x1 + 0.5):
+                    continue
+                full = w[4]
+                for i, line in enumerate(lines):
+                    toks = line.split(" ")
+                    if wr.x0 < r.x0 - 0.5 and toks and toks[0] and toks[0] != full and full.endswith(toks[0]):
+                        toks[0] = full
+                    elif wr.x1 > r.x1 + 0.5 and toks and toks[-1] and toks[-1] != full and full.startswith(toks[-1]):
+                        toks[-1] = full
+                    else:
+                        continue
+                    lines[i] = " ".join(toks)
+                    break
+            row[c] = "\n".join(lines)
+        out.append(row)
+    return out
+
+
 def _join_split_numbers(t, raw: list[list], words: list) -> list[list]:
     """Table detection can cut "6 500,00 DH" into two cells ("6" | "500,00 DH") at the thousands space.
     Rejoin them when the two words sit on one line with an ordinary word gap between them (a real
@@ -97,7 +133,7 @@ def native_layout(page: pymupdf.Page, number: int) -> dict:
         found = []
     page_words = page.get_text("words") if found else []
     for i, t in enumerate(found, 1):
-        raw = _join_split_numbers(t, t.extract(), page_words)
+        raw = _join_split_numbers(t, _restore_clipped_words(t, t.extract(), page_words), page_words)
         rbs = [r.bbox for r in t.rows] if len(t.rows) == len(raw) else [None] * len(raw)
         pairs = [([_clean(c) for c in row], rb) for row, rb in zip(raw, rbs)]
         pairs = [(r, rb) for r, rb in pairs if any(r)]  # drop empty rows, keeping boxes aligned

@@ -96,6 +96,79 @@ def _quantity_from_row(item: dict, src: dict, lang: str | None):
     return None
 
 
+def _unglue_quantity(item: dict) -> str | None:
+    """Quantity and unit price printed in one cell ("1 5 000,00") read as one number (15 000): when
+    q x p doesn't give the amount but q x (p without its leading q digits) does, split them."""
+    q, p, a, rate = item.get("quantity"), item.get("unit_price"), item.get("amount"), item.get("tax_rate") or 0
+    if not all(isinstance(x, (int, float)) and x > 0 for x in (q, p, a)) or not float(q).is_integer():
+        return None
+    ok = lambda price: any(_close(q * price * f, a) for f in (1, 1 + rate / 100))  # noqa: E731
+    if ok(p):
+        return None
+    qs, whole = str(int(q)), f"{p:.2f}"
+    digits, cents = whole.split(".")
+    if not digits.startswith(qs) or len(digits) <= len(qs):
+        return None
+    rest = float(digits[len(qs):] + "." + cents)
+    if rest > 0 and ok(rest):
+        item["unit_price"] = int(rest) if rest.is_integer() else rest
+        return f"unit price {p:g} -> {rest:g} (quantity {qs} was glued to it)"
+    return None
+
+
+# ---------------------------------------------------------------- blank templates / placeholders
+
+_PLACEHOLDER = re.compile(
+    r"^\s*(?:[xX#*_.\-]\s*){3,}$"                                    # XXXX, xxx, ----, ____
+    r"|^\s*(?:jj|dd)\s*[/.\-]\s*mm\s*[/.\-]\s*(?:aaaa|yyyy|aa|yy)\s*$"  # jj/mm/aaaa, dd/mm/yyyy
+    r"|^\s*mm\s*[/.\-]\s*(?:jj|dd)\s*[/.\-]\s*(?:aaaa|yyyy)\s*$"
+    r"|^\s*(?:nom\s+de\s+(?:la\s+soci[ée]t[ée]|l['’]entreprise)|nom\s+et\s+pr[ée]nom\b.*|raison\s+sociale"
+    r"|votre\s+(?:soci[ée]t[ée]|entreprise|nom)|company\s+name|your\s+(?:company|name)|client\s+name"
+    r"|customer\s+name|logo|lorem\s+ipsum.*)\s*$", re.I)
+_LABEL_ONLY = re.compile(r"[^\W\d_][\w°'’ .()/-]*?\s*:", re.U)
+
+
+def is_placeholder(v) -> bool:
+    if not isinstance(v, str) or not v.strip():
+        return False
+    if _PLACEHOLDER.match(v):
+        return True
+    rest = _LABEL_ONLY.sub("", v)     # "Adresse : Ville : Tél :" is labels with nothing filled in
+    return ":" in v and not re.sub(r"[\s,;•|]+", "", rest)
+
+
+def clear_placeholders(data: dict, sources: dict) -> list[dict]:
+    """Template text left in place of values ("XXXX", "jj/mm/aaaa", "Nom de la société", "Adresse :
+    Ville :") is cleared; with several of them the document is reported as a blank template."""
+    found = []
+    paths = ([k for k in ("invoice_number", "purchase_order", "payment_terms", "payment_details", "notes",
+                          "invoice_date", "due_date")]
+             + [f"{p}.{k}" for p in ("vendor", "customer") for k in (data.get(p) or {})])
+    for path in paths:
+        party, _, key = path.rpartition(".")
+        holder = data.get(party) if party else data
+        if not isinstance(holder, dict):
+            continue
+        src = sources.get(path) or {}
+        orig = src.get("original_value")
+        value = holder.get(key)
+        if is_placeholder(value) or (value is None and is_placeholder(orig)):
+            found.append((path, orig if orig is not None else value))
+            holder[key] = None
+            if src:
+                src["normalized_value"] = None
+                src.setdefault("repairs", []).append("template placeholder cleared")
+    if not found:
+        return []
+    shown = ", ".join(f"{p} '{v}'" for p, v in found[:6])
+    issues = [{"code": "placeholder_cleared", "severity": "warning", "fields": [p for p, _ in found],
+               "message": f"Template placeholders, not values; cleared: {shown}"}]
+    if len(found) >= 3:
+        issues.append({"code": "blank_template", "severity": "error", "fields": [],
+                       "message": "This looks like a blank invoice template (unfilled placeholders), not a real invoice"})
+    return issues
+
+
 _NUMERIC_COLS = ("quantity", "unit_price", "amount")
 
 
@@ -156,6 +229,9 @@ def fix_line_items(data: dict, sources: dict, lang: str | None) -> list[dict]:
             if n is not None:
                 it["quantity"] = n
                 msg = f"quantity {n} read from the row (× unit price = amount)"
+        unglued = _unglue_quantity(it)
+        if unglued:
+            msg = unglued
         if msg:
             src.setdefault("repairs", []).append(msg)
             src["normalized_value"] = dict(it)
@@ -462,7 +538,8 @@ def infer_tax_bases(data: dict, sources: dict) -> list[dict]:
 
 def apply(data: dict, sources: dict, document: dict, lang: str | None = None) -> list[dict]:
     """Mutates data and sources in place; returns the issues to show the reviewer."""
-    issues = merge_continuation_rows(data, sources)
+    issues = clear_placeholders(data, sources)
+    issues += merge_continuation_rows(data, sources)
     issues += fix_line_items(data, sources, lang)
     issues += clean_taxes(data, sources)
     issues += stamp_duty_from_text(data, sources, document, lang)
