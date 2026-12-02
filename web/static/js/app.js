@@ -195,6 +195,7 @@ function renderCard(card, inv) {
 
 // ---------------------------------------------------------------- history / review queue
 let searchTimer;
+const selected = new Set();   // invoice ids ticked in the history table (kept across refreshes)
 $("#search").addEventListener("input", () => { clearTimeout(searchTimer); searchTimer = setTimeout(loadHistory, 250); });
 $("#status-filter").addEventListener("change", loadHistory);
 
@@ -209,7 +210,8 @@ async function loadHistory() {
   $("#history-empty").hidden = rows.length > 0;
   $("#history").closest(".table-panel").hidden = rows.length === 0;
   $("#history tbody").innerHTML = rows.map((r) => `
-    <tr data-id="${r.id}" tabindex="0">
+    <tr data-id="${r.id}" tabindex="0" class="${selected.has(r.id) ? "sel" : ""}">
+      <td class="c-sel"><input type="checkbox" class="row-sel" aria-label="Sélectionner la facture #${r.id}"${selected.has(r.id) ? " checked" : ""}></td>
       <td class="c-id">${r.id}</td><td class="c-file" title="${esc(r.filename)}">${esc(r.filename)}</td>
       <td class="c-vendor">${esc(r.vendor_name) || '<span class="muted">Fournisseur inconnu</span>'}</td>
       <td class="c-number">${esc(r.invoice_number)}</td><td class="c-date">${esc(r.invoice_date)}</td>
@@ -223,11 +225,61 @@ async function loadHistory() {
     tr.addEventListener("keydown", (e) => { if (e.key === "Enter" && e.target === tr) openDetail(+tr.dataset.id, loadHistory); });
   });
   $$("#history .send-hook").forEach((b) => b.addEventListener("click", (e) => { e.stopPropagation(); sendWebhook(b); }));
+  const shown = new Set(rows.map((r) => r.id));
+  for (const id of [...selected]) if (!shown.has(id)) selected.delete(id);   // filtered out or deleted elsewhere
+  $$("#history .c-sel").forEach((td) => td.addEventListener("click", (e) => e.stopPropagation()));
+  $$("#history .row-sel").forEach((cb) => cb.addEventListener("change", () => {
+    const tr = cb.closest("tr"), id = +tr.dataset.id;
+    cb.checked ? selected.add(id) : selected.delete(id);
+    tr.classList.toggle("sel", cb.checked);
+    updateSelection();
+  }));
+  updateSelection();
   clearTimeout(loadHistory._t);
   const busy = rows.some((r) => PENDING.has(r.status) || ["pending", "retrying"].includes(r.webhook?.status));
   if (busy && $("#tab-history").classList.contains("active"))
     loadHistory._t = setTimeout(loadHistory, rows.some((r) => PENDING.has(r.status)) ? 2000 : 5000);
 }
+
+function updateSelection() {
+  const boxes = $$("#history .row-sel");
+  const n = selected.size;
+  const all = $("#select-all");
+  all.checked = boxes.length > 0 && n === boxes.length;
+  all.indeterminate = n > 0 && n < boxes.length;
+  const btn = $("#delete-selected");
+  btn.hidden = n === 0;
+  btn.textContent = `Supprimer (${n})`;
+}
+
+$("#select-all").addEventListener("change", (e) => {
+  $$("#history .row-sel").forEach((cb) => {
+    cb.checked = e.target.checked;
+    const id = +cb.closest("tr").dataset.id;
+    e.target.checked ? selected.add(id) : selected.delete(id);
+    cb.closest("tr").classList.toggle("sel", e.target.checked);
+  });
+  updateSelection();
+});
+
+$("#delete-selected").addEventListener("click", async () => {
+  const ids = [...selected];
+  if (!ids.length) return;
+  if (!confirm(`Supprimer ${ids.length} facture${ids.length > 1 ? "s" : ""} et leurs fichiers ? Cette action est définitive.`)) return;
+  const btn = $("#delete-selected");
+  btn.disabled = true;
+  let done = 0;
+  const failed = [];
+  for (const id of ids) {   // one at a time: the engine deletes the row and its stored file
+    btn.textContent = `Suppression… ${done + failed.length + 1}/${ids.length}`;
+    try { await api(`/api/invoices/${id}`, { method: "DELETE" }); selected.delete(id); done++; }
+    catch (e) { failed.push(`#${id} : ${e.message}`); }
+  }
+  btn.disabled = false;
+  toast(failed.length ? `${done} supprimée(s), ${failed.length} échec(s) — ${failed[0]}` : `${done} facture${done > 1 ? "s" : ""} supprimée${done > 1 ? "s" : ""}`);
+  refreshCounts();
+  loadHistory();
+});
 
 // Webhook column: delivery status + "Envoyer" (enabled on failures and on validated invoices never sent).
 const hhmm = (iso) => { try { return new Date(iso).toLocaleTimeString("fr-FR", { hour: "2-digit", minute: "2-digit" }); } catch { return ""; } };

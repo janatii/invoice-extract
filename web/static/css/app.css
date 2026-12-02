@@ -76,6 +76,9 @@ body { font-size: 15px; background: #F3F7F7; }
 .toolbar input, .toolbar select { min-height: 44px; font: 15px var(--font); border: 1px solid var(--line-2); border-radius: var(--radius-sm); padding: 0 12px; background: var(--panel); color: var(--ink); }
 .toolbar input { flex: 1 1 260px; }
 .table-panel { overflow-x: auto; }
+.c-sel { width: 36px; text-align: center; cursor: default; }
+.c-sel input { width: 18px; height: 18px; cursor: pointer; accent-color: var(--accent); }
+#history tr.sel td { background: var(--accent-soft); }
 table { width: 100%; border-collapse: collapse; }
 #history th, #history td, .admin-table th, .admin-table td { text-align: left; padding: 11px 14px; border-bottom: 1px solid #E6EEEF; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 260px; }
 #history th, .admin-table th { font-size: 12px; text-transform: uppercase; letter-spacing: .04em; color: var(--muted); font-weight: 600; }

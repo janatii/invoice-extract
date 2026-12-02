@@ -21,3 +21,6 @@ data/
 .DS_Store
 Thumbs.db
 desktop.ini
+
+# Generated test invoices (python -m testgen.generate)
+testgen/out/
