@@ -531,11 +531,15 @@ def drop_unsupported(data: dict, sources: dict, document: dict) -> list[dict]:
              "message": "Not printed on the document, cleared (originals kept in sources): " + ", ".join(dropped)}]
 
 
-def _printed(src: dict | None) -> bool:
-    return bool(src and src.get("evidence"))
+def _base_printed(base: float, src: dict | None, document: dict | None) -> bool:
+    """The base value really appears in the document (the model cites evidence even for values it made up)."""
+    if document is None:
+        return bool(src and src.get("evidence"))
+    from .verification import _found
+    return _found((src or {}).get("original_value") or base, layout.full_text(document))
 
 
-def infer_tax_bases(data: dict, sources: dict) -> list[dict]:
+def infer_tax_bases(data: dict, sources: dict, document: dict | None = None) -> list[dict]:
     """Missing base of a rated tax line: amount / rate (TVA 20 % of 5 540 -> base 27 700). A base the
     model filled in that isn't printed anywhere and doesn't match the amount (often the subtotal before
     a global discount, or a TTC total) is replaced the same way."""
@@ -543,7 +547,7 @@ def infer_tax_bases(data: dict, sources: dict) -> list[dict]:
     for i, t in enumerate(data.get("taxes") or []):
         rate, amount, base = t.get("rate"), t.get("amount"), t.get("base")
         if (isinstance(base, (int, float)) and isinstance(rate, (int, float)) and rate > 0
-                and isinstance(amount, (int, float)) and not _printed(sources.get(f"taxes[{i}].base"))
+                and isinstance(amount, (int, float)) and not _base_printed(base, sources.get(f"taxes[{i}].base"), document)
                 and abs(base * rate / 100 - amount) > max(0.02, abs(amount) * 0.002)):
             t["base"] = None
         if t.get("base") is None and isinstance(rate, (int, float)) and rate > 0 and isinstance(amount, (int, float)):
@@ -583,7 +587,7 @@ def apply(data: dict, sources: dict, document: dict, lang: str | None = None) ->
     issues += fix_line_items(data, sources, lang)
     issues += clean_taxes(data, sources)
     issues += stamp_duty_from_text(data, sources, document, lang)
-    issues += infer_tax_bases(data, sources)
+    issues += infer_tax_bases(data, sources, document)
     issues += fix_ttc_subtotal(data, sources)
     issues += fix_discount_sign(data, sources)
     issues += fix_shipping(data, sources, document, lang)

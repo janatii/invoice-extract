@@ -321,6 +321,9 @@ def _arithmetic(r: _Report, d: dict, sources: dict, text: str):
             r.check("vat_math", None, [])
             continue
         bases = [base] if base is not None else []
+        if base is not None and len(taxes) == 1:
+            # the printed "Total HT" copied as base, VAT applied after the global discount / on shipping
+            bases += [base - disc, base + ship, base - disc + ship]
         if base is None:
             if len(taxes) == 1 and sub is not None:
                 bases += [sub, sub - disc, sub + ship, sub - disc + ship]
