@@ -53,7 +53,12 @@ async def csrf_guard(request: Request, call_next):
     if request.method not in ("GET", "HEAD", "OPTIONS") and request.url.path.startswith(("/api/", "/auth/", "/admin/")):
         if request.headers.get("x-requested-with") != "fetch":
             return JSONResponse({"detail": "Requête refusée"}, status_code=403)
-    return await call_next(request)
+    response = await call_next(request)
+    if request.url.path.startswith("/static/"):
+        # Revalidate on every load (ETag makes it cheap): after a deploy, a page and a script from
+        # different versions would break the app.
+        response.headers["Cache-Control"] = "no-cache"
+    return response
 
 
 # ---------------------------------------------------------------- sessions

@@ -244,15 +244,15 @@ async function loadHistory() {
 function updateSelection() {
   const boxes = $$("#history .row-sel");
   const n = selected.size;
-  const all = $("#select-all");
+  const all = $("#select-all"), btn = $("#delete-selected");
+  if (!all || !btn) return;
   all.checked = boxes.length > 0 && n === boxes.length;
   all.indeterminate = n > 0 && n < boxes.length;
-  const btn = $("#delete-selected");
   btn.hidden = n === 0;
   btn.textContent = `Supprimer (${n})`;
 }
 
-$("#select-all").addEventListener("change", (e) => {
+$("#select-all")?.addEventListener("change", (e) => {
   $$("#history .row-sel").forEach((cb) => {
     cb.checked = e.target.checked;
     const id = +cb.closest("tr").dataset.id;
@@ -262,7 +262,7 @@ $("#select-all").addEventListener("change", (e) => {
   updateSelection();
 });
 
-$("#delete-selected").addEventListener("click", async () => {
+$("#delete-selected")?.addEventListener("click", async () => {
   const ids = [...selected];
   if (!ids.length) return;
   if (!confirm(`Supprimer ${ids.length} facture${ids.length > 1 ? "s" : ""} et leurs fichiers ? Cette action est définitive.`)) return;
