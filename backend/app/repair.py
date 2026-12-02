@@ -273,6 +273,50 @@ def shipping_from_text(document: dict, lang: str | None) -> tuple[float | None, 
     return None, None
 
 
+_TIMBRE_LABEL = re.compile(r"droits?\s+de\s+timbre|timbre\s+fiscal", re.I)
+_AMOUNT_RE = re.compile(_AMOUNT, re.I)
+
+
+def stamp_duty_from_text(data: dict, sources: dict, document: dict, lang: str | None) -> list[dict]:
+    """Droit de timbre printed in the totals ("Droit de Timbre Fiscal (0,25%) | 59,15 DH") but missing
+    from taxes: add it, so the total adds up and the reviewer sees it."""
+    taxes = data.setdefault("taxes", [])
+    if any(re.search(r"timbre", t.get("label") or "", re.I) for t in taxes):
+        return []
+    for pg in reversed(document.get("pages", [])):
+        for b in pg.get("blocks", []):
+            if b["type"] == "table":
+                lines = [(" | ".join(r), r_i) for r_i, r in enumerate(b.get("rows") or [])
+                         if sum(bool(c.strip()) for c in r) <= 3]
+            else:
+                lines = [(b.get("text") or "", None)]
+            for text, row in lines:
+                m = _TIMBRE_LABEL.search(text)
+                if not m:
+                    continue
+                rest = text[m.start():]
+                amounts = [a for a in _AMOUNT_RE.finditer(rest) if not re.match(r"\s*%", rest[a.end():])]
+                amount = to_number(amounts[-1].group(0), lang) if amounts else None
+                if not amount:
+                    continue
+                printed = amounts[-1].group(0).strip()
+                label = clean_text(rest[:amounts[-1].start()].strip(" |:-–"))
+                rate_m = re.search(r"(\d+(?:[.,]\d+)?)\s*%", label)
+                rate = to_number(rate_m.group(1), lang) if rate_m else None
+                i = len(taxes)
+                taxes.append({"label": label, "rate": rate, "base": None, "amount": abs(amount)})
+                ev = {"page": pg["page"], "block": b["id"], "bbox": b.get("bbox"), "text": text}
+                if row is not None:
+                    ev["row"] = row
+                for k, orig, val in (("label", label, label), ("rate", rate_m.group(0) if rate_m else None, rate),
+                                     ("amount", printed, abs(amount))):
+                    sources[f"taxes[{i}].{k}"] = {"original_value": orig, "normalized_value": val, "evidence": [ev],
+                                                  "cited": [b["id"]], "recovered_from_text": True}
+                return [{"code": "stamp_duty_from_text", "severity": "info", "fields": [f"taxes[{i}].amount"],
+                         "message": f"'{label}' ({abs(amount):g}) is printed but was not extracted; added to taxes"}]
+    return []
+
+
 def fix_discount_sign(data: dict, sources: dict) -> list[dict]:
     """Invoice-level discount is an amount subtracted from the subtotal: printed "-620.00" -> 620."""
     d = data.get("discount")
@@ -421,6 +465,7 @@ def apply(data: dict, sources: dict, document: dict, lang: str | None = None) ->
     issues = merge_continuation_rows(data, sources)
     issues += fix_line_items(data, sources, lang)
     issues += clean_taxes(data, sources)
+    issues += stamp_duty_from_text(data, sources, document, lang)
     issues += infer_tax_bases(data, sources)
     issues += fix_discount_sign(data, sources)
     issues += fix_shipping(data, sources, document, lang)

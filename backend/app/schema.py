@@ -250,7 +250,8 @@ def to_rate(v, lang: str | None = None):
     """VAT rate as a percentage: '20 %' -> 20, and '0,20' (printed as a fraction) -> 20.
     No VAT rate is below 1 %, so 0 < x < 1 without a '%' sign means a fraction."""
     n = to_number(v, lang)
-    if n is not None and 0 < n < 1 and "%" not in str(v):
+    # Only text as printed can be a fraction: numbers were already converted once (0.25 % stays 0.25).
+    if n is not None and 0 < n < 1 and isinstance(v, str) and "%" not in v:
         n = round(n * 100, 4)
         n = int(n) if float(n).is_integer() else n
     return n

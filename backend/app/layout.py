@@ -43,6 +43,45 @@ def _clean(s) -> str:
 
 # ---------------------------------------------------------------- native (digital PDF pages)
 
+_HEAD_DIGITS = re.compile(r"-?\d{1,3}")
+_TAIL_DIGITS = re.compile(r"\d{3}(?:[ .\u202f\u00a0]\d{3})*(?:[.,]\d{1,2})?(?!\d)")
+
+
+def _join_split_numbers(t, raw: list[list], words: list) -> list[list]:
+    """Table detection can cut "6 500,00 DH" into two cells ("6" | "500,00 DH") at the thousands space.
+    Rejoin them when the two words sit on one line with an ordinary word gap between them (a real
+    column gap is several times wider)."""
+    rows = getattr(t, "rows", None) or []
+    if len(rows) != len(raw):
+        return raw
+    out = []
+    for row, trow in zip(raw, rows):
+        row = list(row)
+        cells = list(getattr(trow, "cells", None) or [])
+        if len(cells) != len(row):
+            out.append(row)
+            continue
+        for a in range(len(row) - 1):
+            head = (row[a] or "").strip()
+            if not cells[a] or not _HEAD_DIGITS.fullmatch(head):
+                continue
+            b = next((k for k in range(a + 1, len(row)) if (row[k] or "").strip()), None)
+            if b is None or not cells[b]:
+                continue
+            tail = (row[b] or "").strip()
+            first = tail.split()[0] if tail.split() else ""
+            if not _TAIL_DIGITS.match(first):
+                continue
+            ra, rb = pymupdf.Rect(cells[a]), pymupdf.Rect(cells[b])
+            wa = [w for w in words if w[4] == head and pymupdf.Rect(w[:4]).intersects(ra)]
+            wb = [w for w in words if w[4] == first and pymupdf.Rect(w[:4]).intersects(rb)]
+            if any(abs(x[1] - y[1]) < 1 and 0 <= y[0] - x[2] < 0.6 * (x[3] - x[1]) for x in wa for y in wb):
+                row[b] = f"{head} {tail}"
+                row[a] = ""
+        out.append(row)
+    return out
+
+
 def native_layout(page: pymupdf.Page, number: int) -> dict:
     w, h = page.rect.width, page.rect.height
     rot = page.rotation_matrix  # text coordinates are unrotated; bring them into the displayed page
@@ -56,8 +95,9 @@ def native_layout(page: pymupdf.Page, number: int) -> dict:
     except Exception as e:  # table detection is best effort
         log.warning("page %d: table detection failed: %s", number, e)
         found = []
+    page_words = page.get_text("words") if found else []
     for i, t in enumerate(found, 1):
-        raw = t.extract()
+        raw = _join_split_numbers(t, t.extract(), page_words)
         rbs = [r.bbox for r in t.rows] if len(t.rows) == len(raw) else [None] * len(raw)
         pairs = [([_clean(c) for c in row], rb) for row, rb in zip(raw, rbs)]
         pairs = [(r, rb) for r, rb in pairs if any(r)]  # drop empty rows, keeping boxes aligned
