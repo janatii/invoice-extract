@@ -91,7 +91,7 @@ def _party(R, loc, vendor):
                  vat_number=("ESB" + digits(R, 8)) if vendor else None)
 
 
-def random_spec(i: int, R: random.Random) -> Spec:
+def random_spec(i: int, R: random.Random, prefix: str = "r") -> Spec:
     loc = R.choice(["ma"] * 6 + ["ar", "fr", "us", "uk", "de", "es"])
     lang, currency, curs, numfmts, datefmts, rates, numpat = LOCALES[loc]
     cur_style, cur_prefix = R.choice(curs)
@@ -163,7 +163,7 @@ def random_spec(i: int, R: random.Random) -> Spec:
     if loc == "ar":   # bilingual layout prints Arabic descriptions only as a second line sometimes
         if R.random() < 0.5:
             lines[0].desc2 = "منتوج محلي"
-    sid = f"r{i:03d}_{loc}_{layout}" + ("_" + "-".join(feats[:3]) if feats else "")
+    sid = f"{prefix}{i:03d}_{loc}_{layout}" + ("_" + "-".join(feats[:3]) if feats else "")
     return Spec(sid, f"Random {loc}/{layout}: " + (", ".join(feats) or "plain"),
                 lang=lang, layout=layout, numfmt=R.choice(numfmts), datefmt=R.choice(datefmts),
                 currency=currency, cur_style=cur_style, cur_prefix=cur_prefix, doc_type=doc_type, sign=sign,
@@ -177,4 +177,5 @@ def random_spec(i: int, R: random.Random) -> Spec:
 
 def random_scenarios(n: int, seed: int) -> list[Spec]:
     R = random.Random(seed)
-    return [random_spec(i, R) for i in range(1, n + 1)]
+    prefix = "r" if seed == 7 else f"s{seed}r"     # seed 7 kept its first names; others can't collide
+    return [random_spec(i, R, prefix) for i in range(1, n + 1)]

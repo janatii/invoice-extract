@@ -665,6 +665,72 @@ def shipping_out_of_subtotal(data: dict, sources: dict) -> list[dict]:
     return []
 
 
+_CARRY = re.compile(r"\b(report(?:é|e)?|à\s+reporter|a\s+reporter|carried\s+forward|brought\s+forward|"
+                    r"[üu]bertrag|suma\s+y\s+sigue|suma\s+anterior|transporte)\b", re.I)
+
+
+def _carried_amount(value: float, document: dict | None) -> bool:
+    """The value is printed in a text block or table row that says it is carried to/from another page."""
+    from .verification import _found
+    for pg in (document or {}).get("pages", []):
+        for b in pg.get("blocks", []):
+            rows = [" ".join(r) for r in b.get("rows", [])] if b["type"] == "table" else [b.get("text") or ""]
+            for t in rows:
+                if _CARRY.search(t) and any(_found(f"{v:.2f}", t) for v in (value, -value)):
+                    return True
+    return False
+
+
+def reconcile_totals(data: dict, sources: dict, document: dict | None = None) -> list[dict]:
+    """Subtotal or discount that breaks "subtotal - discount + shipping + taxes = total" while another
+    reading fits exactly:
+      - subtotal = sum of the lines: on multi-page invoices the model often takes the amount carried
+        to the next page ("Report", "Carried forward") instead of the final subtotal;
+      - discount = subtotal x discount %: "Remise globale (2 %)" read as a discount of 2."""
+    def num(k):
+        v = data.get(k)
+        return v if isinstance(v, (int, float)) else None
+    sub, total = num("subtotal"), num("total")
+    if sub is None or total is None:
+        return []
+    disc, ship = num("discount") or 0, num("shipping") or 0
+    vat = sum(t.get("amount") or 0 for t in data.get("taxes") or [] if isinstance(t.get("amount"), (int, float)))
+    sign = -1 if total < 0 else 1
+
+    def fits(s, d):
+        return abs(sign * (abs(s) - abs(d) + abs(ship) + abs(vat)) - total) <= max(0.03, abs(total) * 0.0005)
+    if fits(sub, disc):
+        return []
+    amounts = [it.get("amount") for it in data.get("line_items") or []]
+    lines = round(abs(sum(amounts)), 2) * sign if amounts and all(isinstance(a, (int, float)) for a in amounts) else None
+    candidates = []
+    carried = lines is not None and _carried_amount(sub, document)   # never mask a plain misread
+    if carried:
+        candidates.append(("subtotal", lines, disc))
+    if 0 < abs(disc) < 100:
+        candidates.append(("discount", sub, round(abs(sub) * abs(disc) / 100, 2)))
+        if carried:
+            candidates.append(("both", lines, round(abs(lines) * abs(disc) / 100, 2)))
+    for what, s, d in candidates:
+        if fits(s, d):
+            msgs, fields = [], []
+            if s != sub:
+                data["subtotal"] = s
+                if "subtotal" in sources:
+                    sources["subtotal"]["normalized_value"] = s
+                msgs.append(f"subtotal {sub:g} -> {s:g} (sum of the lines; the first value is likely a carried-forward amount)")
+                fields.append("subtotal")
+            if d != disc:
+                data["discount"] = d
+                if "discount" in sources:
+                    sources["discount"]["normalized_value"] = d
+                msgs.append(f"discount {disc:g} % -> {d:g}")
+                fields.append("discount")
+            return [{"code": "totals_reconciled", "severity": "info", "fields": fields,
+                     "message": "Totals made consistent: " + "; ".join(msgs)}]
+    return []
+
+
 # ---------------------------------------------------------------- entry point
 
 def apply(data: dict, sources: dict, document: dict, lang: str | None = None) -> list[dict]:
@@ -680,6 +746,7 @@ def apply(data: dict, sources: dict, document: dict, lang: str | None = None) ->
     issues += fix_discount_sign(data, sources)
     issues += fix_shipping(data, sources, document, lang)
     issues += shipping_out_of_subtotal(data, sources)
+    issues += reconcile_totals(data, sources, document)
     issues += fill_amount_due(data, sources)
     issues += fix_stamps(data, sources, document)
     issues += fix_ids(data, sources)

@@ -288,7 +288,7 @@ def _arithmetic(r: _Report, d: dict, sources: dict, text: str):
         targets = [x for x in (sub, sub + disc if sub is not None else None, total,
                                total - ship if total is not None else None) if x is not None]
         if targets:
-            ok = any(_close(s, t, len(amounts)) for t in targets)
+            ok = any(_close(abs(s), abs(t), len(amounts)) for t in targets)   # credit notes: signs vary
             r.check("subtotal_vs_lines", ok, ["subtotal"] + [f"line_items[{i}]" for i in range(len(items))],
                     f"Sum of line amounts {_money(s)} does not match "
                     + " or ".join(f"{n} {_money(x)}" for n, x in (("subtotal", sub), ("total", total)) if x is not None)
