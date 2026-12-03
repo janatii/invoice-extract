@@ -340,14 +340,47 @@ function showSub(name) {
 $$(".subtabs button", dlg).forEach((b) => (b.onclick = () => showSub(b.dataset.sub)));
 dlg.addEventListener("click", (e) => { if (e.target === dlg) dlg.close(); });
 
-async function openDetail(id, cb) {
+// Previous / next: the invoices listed in the history table, in its order, when the dialog opened.
+let navIds = [], dirty = false;
+
+async function openDetail(id, cb, keepNav = false) {
   onChange = cb;
   try { current = await api(`/api/invoices/${id}`); } catch (e) { return toast(e.message); }
+  if (!keepNav) navIds = $$("#history tbody tr").map((tr) => +tr.dataset.id);
   fillDetail();
-  showPane("json");
-  showSub("fields");
-  dlg.showModal();
+  dirty = false;
+  updateNav();
+  if (!dlg.open) {
+    showPane("json");
+    showSub("fields");
+    dlg.showModal();
+  }
 }
+
+function updateNav() {
+  const i = navIds.indexOf(current?.id);
+  $(".d-nav").hidden = i < 0 || navIds.length < 2;
+  $("#d-prev").disabled = i <= 0;
+  $("#d-next").disabled = i < 0 || i >= navIds.length - 1;
+  $("#d-pos").textContent = i < 0 ? "" : `${i + 1} / ${navIds.length}`;
+}
+
+async function stepDetail(delta) {
+  const i = navIds.indexOf(current?.id), j = i + delta;
+  if (i < 0 || j < 0 || j >= navIds.length) return;
+  if (dirty && !confirm("Modifications non enregistrées. Passer quand même à l'autre facture ?")) return;
+  await openDetail(navIds[j], onChange, true);
+}
+
+$("#d-prev").addEventListener("click", () => stepDetail(-1));
+$("#d-next").addEventListener("click", () => stepDetail(1));
+dlg.addEventListener("input", () => { dirty = true; });
+dlg.addEventListener("keydown", (e) => {
+  if (e.altKey || e.ctrlKey || e.metaKey || !["ArrowLeft", "ArrowRight"].includes(e.key)) return;
+  if (e.target.closest("input, textarea, select, [contenteditable]")) return;   // keep arrows for editing
+  e.preventDefault();
+  stepDetail(e.key === "ArrowLeft" ? -1 : 1);
+});
 
 function renderPages(inv) {
   const view = $("#d-view");
@@ -557,7 +590,7 @@ function focusField(path) {
 // ---- actions
 async function save(data) {
   current = await putJSON(`/api/invoices/${current.id}`, { data });
-  fillDetail(); onChange?.(current); refreshCounts();
+  fillDetail(); dirty = false; onChange?.(current); refreshCounts();
   return current;
 }
 

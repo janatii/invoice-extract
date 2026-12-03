@@ -24,3 +24,4 @@ desktop.ini
 
 # Generated test invoices (python -m testgen.generate)
 testgen/out/
+testgen/out_random*/

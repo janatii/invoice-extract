@@ -7,6 +7,9 @@ exact values a perfect extraction returns, then runs the real pipeline on them a
 # from the repo root, with the backend venv
 .venv\Scripts\python -m testgen.generate            # -> testgen\out\*.pdf|jpg + *.json + index.json
 .venv\Scripts\python -m testgen.generate 05 06      # only some scenarios (id prefixes)
+.venv\Scripts\python -m testgen.generate --random 40 --seed 7   # hold-out set -> testgen\out_random_s7\
+#   random mixes of country, layout, formats, discounts, shipping, timbre, RAS, deposit, credit notes and
+#   effects; a new seed gives a new set the pipeline was never tuned on (evaluate.py --dir <folder>)
 
 # score: runs stages 2-5 in-process with the model/OCR from the environment
 cd backend

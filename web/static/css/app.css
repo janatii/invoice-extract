@@ -175,6 +175,10 @@ dialog { width: min(1240px, 96vw); height: min(880px, 92vh); padding: 0; border:
 dialog[open] { display: flex; flex-direction: column; }
 dialog::backdrop { background: rgb(11 36 39 / .55); }
 .detail-head { display: flex; align-items: center; gap: 10px; padding: 10px 16px; border-bottom: 1px solid var(--line); }
+.d-nav { display: flex; align-items: center; gap: 2px; flex: none; }
+.d-nav[hidden] { display: none; }
+.d-nav .icon:disabled { opacity: .3; cursor: default; }
+#d-pos { font-size: 12px; min-width: 44px; text-align: center; font-variant-numeric: tabular-nums; }
 .detail-head h2 { font-family: var(--font); letter-spacing: 0; font-size: 15px; margin: 0; flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 button.icon { background: none; border: 0; color: var(--muted); padding: 8px; border-radius: 6px; cursor: pointer; min-width: 40px; min-height: 40px; }
 button.icon:hover { background: var(--bg-alt); color: var(--ink); }

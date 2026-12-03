@@ -17,11 +17,20 @@ OUT = Path(__file__).resolve().parent / "out"
 def main():
     ap = argparse.ArgumentParser(description="Generate test invoices with ground truth")
     ap.add_argument("only", nargs="*", help="scenario id prefixes")
-    ap.add_argument("--out", type=Path, default=OUT)
+    ap.add_argument("--out", type=Path, default=None)
+    ap.add_argument("--random", type=int, metavar="N", help="N random invoices (hold-out set) instead of the scenarios")
+    ap.add_argument("--seed", type=int, default=1, help="seed for --random")
     args = ap.parse_args()
+    if args.random:
+        from .random_cases import random_scenarios
+        specs = random_scenarios(args.random, args.seed)
+        args.out = args.out or OUT.parent / f"out_random_s{args.seed}"
+    else:
+        specs = scenarios()
+        args.out = args.out or OUT
     args.out.mkdir(parents=True, exist_ok=True)
     index = []
-    for spec in scenarios():
+    for spec in specs:
         if args.only and not any(spec.id.startswith(p) for p in args.only):
             continue
         data, ext = render(spec)
