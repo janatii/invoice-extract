@@ -110,6 +110,7 @@ document.addEventListener("paste", (ev) => {
 const PENDING = new Set(["queued", "processing"]);
 const isPdf = (f) => f.type === "application/pdf" || /\.pdf$/i.test(f.name);
 const accepted = (f) => f.type.startsWith("image/") || isPdf(f);
+const BATCH = 20;        // = MAX_UPLOAD_FILES on the server
 const cards = new Map(); // invoice id -> card element (cards waiting for a result)
 
 async function handleFiles(list) {
@@ -132,17 +133,22 @@ async function handleFiles(list) {
     $("#queue").prepend(card);
     return card;
   });
-  const fd = new FormData();
-  files.forEach((f) => fd.append("files", f));
-  try {
-    const res = await api("/api/extract", { method: "POST", body: fd });
-    res.forEach((inv, i) => {
-      renderCard(els[i], inv);
-      if (inv.id && PENDING.has(inv.status)) cards.set(inv.id, els[i]);
-    });
-  } catch (e) {
-    els.forEach((c, i) => renderCard(c, { filename: files[i].name, status: "error", error: e.message }));
-    if (e.status === 402) toast(e.message);
+  // The server takes at most BATCH files per request: send bigger selections in several requests.
+  for (let start = 0; start < files.length; start += BATCH) {
+    const part = files.slice(start, start + BATCH), partEls = els.slice(start, start + BATCH);
+    const fd = new FormData();
+    part.forEach((f) => fd.append("files", f));
+    try {
+      const res = await api("/api/extract", { method: "POST", body: fd });
+      res.forEach((inv, i) => {
+        renderCard(partEls[i], inv);
+        if (inv.id && PENDING.has(inv.status)) cards.set(inv.id, partEls[i]);
+      });
+    } catch (e) {
+      partEls.forEach((c, i) => renderCard(c, { filename: part[i].name, status: "error", error: e.message }));
+      if (e.status === 402) { toast(e.message); break; }
+    }
+    pollCards();
   }
   loadMe().catch(() => {});
   pollCards();
