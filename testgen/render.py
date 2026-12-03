@@ -242,7 +242,7 @@ def _html_pages(spec: Spec, per_page: int) -> tuple[list[str], str]:
             vat_tbl = ""
             if len(c["taxes"]) > 1:
                 vat_tbl = (f"<table class='bord'><tr><th>{lab['rate']}</th><th>{lab['base']}</th><th>{lab['vat_sum']}</th></tr>"
-                           + "".join(f"<tr><td>{lab['vat']} {fmt_num(t['rate'], spec.numfmt, 0)}%</td>"
+                           + "".join(f"<tr><td>{lab['vat']} {fmt_rate(t['rate'], spec)}%</td>"
                                      f"<td class='pu'>{fmt_money(t['base'], spec)}</td><td class='pu'>"
                                      f"{fmt_money(t['amount'], spec)}</td></tr>" for t in c["taxes"]) + "</table>")
             left = vat_tbl + (f"<p class='small'>{esc(spec.vat_note)}</p>" if spec.vat_note else "")
@@ -352,7 +352,7 @@ def _render_receipt(spec: Spec) -> pymupdf.Document:
         lines.append(left + " " * max(1, 32 - len(left) - len(right)) + right)
     lines.append("-" * 32)
     for t in c["taxes"]:
-        left, right = f"dont TVA {fmt_num(t['rate'], spec.numfmt, 0)}%", fmt_num(t["amount"], spec.numfmt)
+        left, right = f"dont TVA {fmt_rate(t['rate'], spec)}%", fmt_num(t["amount"], spec.numfmt)
         lines.append(left + " " * max(1, 32 - len(left) - len(right)) + right)
     left, right = f"TOTAL {spec.cur_style}", fmt_num(c["total"], spec.numfmt)
     lines += [left + " " * max(1, 32 - len(left) - len(right)) + right, "-" * 32, spec.payment_terms or "", "MERCI DE VOTRE VISITE"]

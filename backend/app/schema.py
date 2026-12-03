@@ -274,7 +274,7 @@ def parse_date(v, lang: str | None = None, month_first: bool = False) -> str | N
         if b > 12:
             return _mk(y, a, b)
         return _mk(y, a, b) if month_first else _mk(y, b, a)
-    s2 = s.replace("1er", "1").replace(",", " ").replace(".", " ")
+    s2 = re.sub(r"[,./\-]", " ", s.replace("1er", "1"))   # 15 mars 2024, 05-May-2026, 5/Jan/2026
     m = re.search(r"(\d{1,2})(?:st|nd|rd|th)?\s+([a-zéûô]+)\s+(\d{2,4})", s2)  # 15 mars 2024 / 15th March 2024
     if m and m.group(2) in _MONTHS:
         return _mk(int(m.group(3)), _MONTHS[m.group(2)], int(m.group(1)))
@@ -284,11 +284,16 @@ def parse_date(v, lang: str | None = None, month_first: bool = False) -> str | N
     return None
 
 
+_NULL_WORDS = {"null", "none", "n/a", "nan", "undefined"}
+
+
 def clean_text(v) -> str | None:
     if v is None:
         return None
-    s = re.sub(r"\s+", " ", str(v)).strip()
-    return s or None
+    s = str(v)
+    s = re.sub(r"(?<=\w)­(?=\w)", "-", s).replace("­", "")   # soft hyphen: BC­9364 -> BC-9364
+    s = re.sub(r"\s+", " ", s).strip()
+    return None if not s or s.lower() in _NULL_WORDS else s
 
 
 def _empty(v) -> bool:

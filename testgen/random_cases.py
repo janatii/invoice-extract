@@ -115,6 +115,10 @@ def random_spec(i: int, R: random.Random) -> Spec:
     layout = "bilingual" if loc == "ar" else R.choice(["classic"] * 4 + ["modern"] * 2 + ["landscape", "text"])
     if layout == "text" and n_lines > 8:
         layout = "classic"
+    if layout == "text":          # the text-column layout has no discount column
+        for l in lines:
+            l.disc_pct = None
+        feats = [f for f in feats if f != "line-disc"]
     kw = {}
     if loc in ("ma", "fr") and R.random() < 0.15 and not any(l.disc_pct for l in lines):
         kw["prices_ttc"] = True
@@ -147,6 +151,8 @@ def random_spec(i: int, R: random.Random) -> Spec:
     effects = []
     e = R.choice([None] * 7 + ["stamp", "watermark", "scan", "photo", "rotate90", "tiny"])
     if e == "tiny" and n_lines < 12:
+        e = None
+    if e == "photo" and n_lines > 12:   # a photo is one page
         e = None
     if e:
         effects.append(e)

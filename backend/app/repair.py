@@ -244,7 +244,8 @@ def fix_line_items(data: dict, sources: dict, lang: str | None) -> list[dict]:
 
 _TAX = re.compile(r"\b(t\.?v\.?a|vat|tax(e|es)?|gst|hst|pst|qst|tps|tvq|iva|mwst|ust|igst|cgst|sgst|"
                   r"sales\s+tax|excise|accises?|droits?\s+de\s+timbre)\b", re.I)
-_SHIP = re.compile(r"\b(shipping|freight|delivery|carriage|postage|s\s*&\s*h|handling|frais\s+de\s+port|port|"
+_SHIP = re.compile(r"\b(shipping|freight|delivery|carriage|postage|s\s*&\s*h|handling|frais\s+de\s+port|port|portes|"
+                   r"env[íi]o|gastos\s+de\s+env[íi]o|versand(?:kosten)?|lieferung|"
                    r"livraison|transport|exp[ée]dition|fret)\b", re.I)
 _DISC = re.compile(r"\b(discount|remise|rabais|ristourne|escompte|r[ée]duction|promo(tion)?|coupon|rebate)\b", re.I)
 _WITHHOLD = re.compile(r"\b(retenue\s+(?:à|a)\s+la\s+source|retenue|r\.?a\.?s|withholding|withheld|"
@@ -578,6 +579,92 @@ def fix_ttc_subtotal(data: dict, sources: dict) -> list[dict]:
     return []
 
 
+# ---------------------------------------------------------------- VAT summary table
+
+def _in_text(x: float, text: str) -> bool:
+    from .verification import _found
+    return any(_found(f"{v:.2f}", text) for v in (x, -x))
+
+
+def fix_vat_summary(data: dict, sources: dict, document: dict) -> list[dict]:
+    """Multi-rate invoices print a "rate | base | VAT" table next to the totals; the model mixes its
+    columns. Per rated VAT line:
+      - amount equal to the base: one of them was copied from the other column. Keep the reading
+        whose missing value (base x rate, or amount / rate) is printed on the document.
+      - the same rate twice: keep the line whose base x rate gives its amount."""
+    taxes = data.get("taxes") or []
+    text = layout.full_text(document) if document else ""
+    fixed, dropped = [], []
+    for i, t in enumerate(taxes):
+        rate, base, amount = t.get("rate"), t.get("base"), t.get("amount")
+        if not (isinstance(rate, (int, float)) and 0 < rate < 100 and isinstance(base, (int, float))
+                and isinstance(amount, (int, float)) and base and abs(base - amount) < 0.01):
+            continue
+        as_amount, as_base = round(base * rate / 100, 2), round(amount * 100 / rate, 2)
+        if text and _in_text(as_amount, text):
+            t["amount"] = as_amount
+            fixed.append(f"taxes[{i}].amount")
+        elif text and _in_text(as_base, text):
+            t["base"] = as_base
+            fixed.append(f"taxes[{i}].base")
+    by_rate: dict = {}
+    for i, t in enumerate(taxes):
+        if isinstance(t.get("rate"), (int, float)) and t["rate"] > 0 and not re.search(r"timbre|stamp", t.get("label") or "", re.I):
+            by_rate.setdefault(t["rate"], []).append(i)
+    drop = set()
+    for rate, idx in by_rate.items():
+        if len(idx) < 2:
+            continue
+        good = [i for i in idx if isinstance(taxes[i].get("base"), (int, float)) and isinstance(taxes[i].get("amount"), (int, float))
+                and abs(taxes[i]["base"] * rate / 100 - taxes[i]["amount"]) <= max(0.02, abs(taxes[i]["amount"]) * 0.002)]
+        keep = good[0] if good else idx[0]
+        drop |= {i for i in idx if i != keep}
+    if drop:
+        data["taxes"] = [t for i, t in enumerate(taxes) if i not in drop]
+        dropped = [f"{taxes[i].get('rate'):g} %" for i in sorted(drop)]
+        # sources are keyed by index: rebuild them for the kept lines
+        moved = {}
+        for new, old in enumerate(i for i in range(len(taxes)) if i not in drop):
+            for k in [k for k in sources if k.startswith(f"taxes[{old}]")]:
+                moved[k.replace(f"taxes[{old}]", f"taxes[{new}]", 1)] = sources[k]
+        for k in [k for k in sources if k.startswith("taxes[")]:
+            del sources[k]
+        sources.update(moved)
+    issues = []
+    if fixed:
+        issues.append({"code": "vat_columns_fixed", "severity": "info", "fields": fixed,
+                       "message": "VAT amount and base were the same number; corrected from the VAT summary table"})
+    if dropped:
+        issues.append({"code": "vat_duplicate_dropped", "severity": "info", "fields": ["taxes"],
+                       "message": "Same VAT rate listed twice (totals and summary table); kept the consistent line: "
+                                  + ", ".join(dropped)})
+    return issues
+
+
+def fill_amount_due(data: dict, sources: dict) -> list[dict]:
+    """No "net à payer" read (credit notes often print only the total): nothing deducted -> amount due = total."""
+    if data.get("amount_due") is None and isinstance(data.get("total"), (int, float)) and not any(
+            data.get(k) for k in ("amount_paid", "withholding_tax", "deposit")):
+        data["amount_due"] = data["total"]
+        return [{"code": "amount_due_from_total", "severity": "info", "fields": ["amount_due"],
+                 "message": "Amount due not printed separately; equal to the total"}]
+    return []
+
+
+def shipping_out_of_subtotal(data: dict, sources: dict) -> list[dict]:
+    """Shipping read from the totals but also added into the subtotal: subtotal = lines (net of discounts)."""
+    ship, sub = data.get("shipping"), data.get("subtotal")
+    amounts = [it.get("amount") for it in data.get("line_items") or []]
+    if not ship or not isinstance(sub, (int, float)) or not amounts or any(not isinstance(a, (int, float)) for a in amounts):
+        return []
+    lines = round(sum(amounts), 2)
+    if abs(lines + ship - sub) <= 0.02 and abs(lines - sub) > 0.02:
+        data["subtotal"] = lines
+        return [{"code": "shipping_out_of_subtotal", "severity": "info", "fields": ["subtotal"],
+                 "message": f"Subtotal {sub:g} included shipping {ship:g}; set to the line total {lines:g}"}]
+    return []
+
+
 # ---------------------------------------------------------------- entry point
 
 def apply(data: dict, sources: dict, document: dict, lang: str | None = None) -> list[dict]:
@@ -587,10 +674,13 @@ def apply(data: dict, sources: dict, document: dict, lang: str | None = None) ->
     issues += fix_line_items(data, sources, lang)
     issues += clean_taxes(data, sources)
     issues += stamp_duty_from_text(data, sources, document, lang)
+    issues += fix_vat_summary(data, sources, document)
     issues += infer_tax_bases(data, sources, document)
     issues += fix_ttc_subtotal(data, sources)
     issues += fix_discount_sign(data, sources)
     issues += fix_shipping(data, sources, document, lang)
+    issues += shipping_out_of_subtotal(data, sources)
+    issues += fill_amount_due(data, sources)
     issues += fix_stamps(data, sources, document)
     issues += fix_ids(data, sources)
     issues += drop_unsupported(data, sources, document)

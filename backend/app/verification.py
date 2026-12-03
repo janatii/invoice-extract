@@ -333,7 +333,7 @@ def _arithmetic(r: _Report, d: dict, sources: dict, text: str):
         if not bases:
             r.check("vat_math", None, [])
             continue
-        ok = any(_close(b * rate / 100, amount) for b in bases)
+        ok = any(_close(abs(b * rate / 100), abs(amount)) for b in bases)   # credit notes: signs vary
         r.check("vat_math", ok, [f"taxes[{i}].amount", f"taxes[{i}].rate"] + ([f"taxes[{i}].base"] if base is not None else []),
                 f"VAT {rate:g} %: {_money(bases[0])} × {rate:g} % = {_money(bases[0] * rate / 100)}, "
                 f"invoice says {_money(amount)}")
@@ -342,7 +342,7 @@ def _arithmetic(r: _Report, d: dict, sources: dict, text: str):
     bases = [_num(t.get("base")) for t in taxes]
     if taxes and all(b is not None for b in bases) and sub is not None:
         s = sum(bases)
-        ok = any(_close(s, x, len(bases)) for x in (sub, sub - disc, sub + ship, sub - disc + ship))
+        ok = any(_close(abs(s), abs(x), len(bases)) for x in (sub, sub - disc, sub + ship, sub - disc + ship))
         r.check("vat_bases_vs_subtotal", ok, ["subtotal"] + [f"taxes[{idx[id(t)]}].base" for t in taxes],
                 f"VAT bases add up to {_money(s)}, subtotal is {_money(sub)}", severity="warning")
     else:
@@ -468,7 +468,7 @@ def _currency_rules(r: _Report, d: dict, sources: dict):
 def _date_rules(r: _Report, d: dict, sources: dict):
     for k in ("invoice_date", "due_date"):
         orig = (sources.get(k) or {}).get("original_value")
-        if orig and not d.get(k):
+        if orig and not d.get(k) and str(orig).strip().lower() not in ("null", "none", "n/a"):
             r.check("dates", False, [k], f"{k.replace('_', ' ').capitalize()} '{orig}' could not be read as a date")
     inv, due = d.get("invoice_date"), d.get("due_date")
     try:
