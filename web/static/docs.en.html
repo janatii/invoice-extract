@@ -43,6 +43,7 @@
       <li><a href="#responses">Responses and retries</a></li>
       <li><a href="#duplicates">Duplicates and updates</a></li>
       <li><a href="#erp">Integrating with your ERP</a></li>
+      <li><a href="#api">REST API</a></li>
       <li><a href="#testing">Testing</a></li>
       <li><a href="#troubleshooting">Troubleshooting</a></li>
       <li><a href="#security">Best practices</a></li>
@@ -51,7 +52,7 @@
 
   <main class="doc">
     <h1>Receive your invoices in your ERP</h1>
-    <p class="lead">As soon as an invoice is validated in Paperlift, we send it to your system as JSON over HTTP (a webhook). This page explains how to receive it, authenticate it and record it in your accounting.</p>
+    <p class="lead">As soon as an invoice is validated in Paperlift, we send it to your system as JSON over HTTP (a webhook). This page explains how to receive it, authenticate it and record it in your accounting. To submit invoices, follow their processing and validate them from your system, see the <a href="#api">REST API</a>.</p>
 
     <div class="mine" id="mine" hidden>
       <b>Your configuration</b>
@@ -436,6 +437,146 @@ grant_type=client_credentials&amp;scope=invoices.write</code></pre></div>
         needs_review=inv["validation"]["errors"] &gt; 0,   # auto-validated with errors
     )</code></pre></div>
       <p>Need the original file (PDF or image) in your document system? Its name is in <code>filename</code>; it is downloaded from the app (the invoice's <b>Original</b> button).</p>
+    </section>
+
+    <section id="api">
+      <h2>REST API</h2>
+      <p>Besides the webhook, your ERP or scripts can drive Paperlift directly: submit invoices, follow their processing, fetch the extracted JSON and validate it. Every response is JSON; dates are UTC (ISO 8601).</p>
+
+      <h3 id="api-auth">Clients and tokens</h3>
+      <ol class="steps-n">
+        <li><span>Open <b>Account › API</b> (<a href="/app#api">direct link</a>), name the client ("Sage ERP", "accounting script"…) and click <b>Créer un client</b>.</span></li>
+        <li><span>Copy the token shown (<code>pl_xxxxxxxx_…</code>): it is displayed only once, and we only keep a hash of it. Its first part (<code>pl_xxxxxxxx</code>) is the client id, shown in the list.</span></li>
+        <li><span>Send it with every call: <code>Authorization: Bearer &lt;token&gt;</code> (or <code>X-API-Key: &lt;token&gt;</code>).</span></li>
+      </ol>
+      <p>One client per application: if a token leaks, revoke that client in the list; access stops at once and the others keep working. Calls made by a client show in the review history as <code>your@email (API: client name)</code>. Invoices sent through the API count against your plan, like the ones uploaded in the app.</p>
+
+      <h3>Endpoints</h3>
+      <table class="ref">
+        <thead><tr><th>Method and path</th><th>Purpose</th></tr></thead>
+        <tbody>
+          <tr><td><code>POST /v1/invoices</code></td><td>Submit one or more invoices (<code>multipart/form-data</code>).</td></tr>
+          <tr><td><code>GET /v1/invoices</code></td><td>List your invoices (<code>status</code>, <code>q</code>, <code>limit</code> ≤ 200, <code>offset</code>).</td></tr>
+          <tr><td><code>GET /v1/invoices/{id}</code></td><td>Processing status, checks and key fields of one invoice.</td></tr>
+          <tr><td><code>GET /v1/invoices/{id}/data</code></td><td>The full extracted JSON and the check report.</td></tr>
+          <tr><td><code>POST /v1/invoices/{id}/validate</code></td><td>Correct (optional), then validate the invoice.</td></tr>
+          <tr><td><code>GET /v1/usage</code></td><td>Plan, invoices used and left, the token's client.</td></tr>
+        </tbody>
+      </table>
+
+      <h3 id="api-submit">Submitting invoices</h3>
+      <p>One or more <code>file</code> (or <code>files</code>) parts, up to 20 per call; PDF, JPEG or PNG up to 25 MB each. The <code>202</code> response comes back at once, before extraction: one item per file, in upload order. A refused file (<code>rejected</code>) or one already sent (<code>duplicate</code>, with <code>duplicate_of</code>) has no <code>id</code> and is not counted. Add <code>?allow_duplicates=true</code> to force a new upload of the same file.</p>
+      <div class="code"><span class="lang">bash</span><button class="copy" type="button">Copy</button><pre><code>curl -X POST <span class="base-url">https://app.paperlift.ma</span>/v1/invoices \
+  -H "Authorization: Bearer $PAPERLIFT_TOKEN" \
+  -F "file=@facture-0872.pdf" \
+  -F "file=@scan-2026-12.jpg"</code></pre></div>
+      <div class="code"><span class="lang">json</span><button class="copy" type="button">Copy</button><pre><code>[
+  {"id": 1042, "filename": "facture-0872.pdf", "status": "queued", "confidence": null,
+   "validation": null, "links": {"self": "/v1/invoices/1042", "data": "/v1/invoices/1042/data",
+   "validate": "/v1/invoices/1042/validate"}, ...},
+  {"filename": "scan-2026-12.jpg", "status": "duplicate", "duplicate_of": 977,
+   "error": "Same file already uploaded as #977 (scan-2026-12.jpg)"}
+]</code></pre></div>
+      <p>Depending on your account's "Vérification avant validation" setting, each extracted invoice ends up in <code>needs_review</code> (waiting for your validation, in the app or through the API) or straight in <code>validated</code>.</p>
+
+      <h3 id="api-status">Following an invoice</h3>
+      <table class="ref">
+        <thead><tr><th>status</th><th>Meaning</th></tr></thead>
+        <tbody>
+          <tr><td><code>queued</code></td><td>Waiting in the queue.</td></tr>
+          <tr><td><code>processing</code></td><td>Extraction running (<code>stage</code> names the step). Allow 20 s to 1 min per invoice.</td></tr>
+          <tr><td><code>needs_review</code></td><td>Extracted; needs checking (failed checks listed in <code>validation.issues</code>, or human review required).</td></tr>
+          <tr><td><code>validated</code></td><td>Validated: final data. The <code>invoice.validated</code> webhook is sent at this point.</td></tr>
+          <tr><td><code>error</code></td><td>Extraction failed (<code>error</code> gives the reason).</td></tr>
+        </tbody>
+      </table>
+      <div class="code"><span class="lang">json</span><button class="copy" type="button">Copy</button><pre><code>{
+  "id": 1042, "filename": "facture-0872.pdf",
+  "status": "needs_review", "stage": null, "error": null,
+  "created_at": "2026-12-04T09:12:03+00:00", "updated_at": "2026-12-04T09:12:41+00:00",
+  "page_count": 1, "confidence": 0.88,
+  "invoice_number": "FA-2026-0872", "invoice_date": "2026-11-28",
+  "vendor_name": "Atlas Fournitures SARL", "total": 14400.0, "currency": "MAD",
+  "edited": false, "reviewed_at": null, "reviewed_by": null,
+  "validation": {"status": "needs_review", "confidence": 0.88,
+                 "errors": 1, "warnings": 0,
+                 "issues": [{"code": "totals_mismatch", "severity": "error",
+                             "message": "...", "fields": ["total"]}]},
+  "links": {"self": "/v1/invoices/1042", "data": "/v1/invoices/1042/data", "validate": "/v1/invoices/1042/validate"}
+}</code></pre></div>
+      <p>Rather than polling, set up the <a href="#overview">webhook</a>: it sends you each validated invoice. If you poll, wait at least 5 s between calls.</p>
+
+      <h3 id="api-data">Fetching the JSON</h3>
+      <p><code>data</code> follows the same schema as the <a href="#payload">webhook payload</a> (<code>invoice.data</code>) and includes human corrections. <code>validation</code> is the full check report (<code>issues</code>: each problem with <code>code</code>, <code>severity</code> error|warning, <code>message</code> and <code>fields</code>; <code>checks</code>; per-field confidence). <code>errors</code> and <code>warnings</code> are counts.</p>
+      <div class="code"><span class="lang">json</span><button class="copy" type="button">Copy</button><pre><code>{
+  "id": 1042, "status": "needs_review", "confidence": 0.88,
+  "data": {
+    "invoice_number": "FA-2026-0872", "invoice_date": "2026-11-28", "currency": "MAD",
+    "vendor": {"name": "Atlas Fournitures SARL", "ice": "001234567000089", ...},
+    "buyer": {...},
+    "line_items": [{"description": "Ramette A4", "quantity": 120, "unit_price": 100.0, "amount": 12000.0, ...}],
+    "subtotal": 12000.0, "taxes": [{"rate": 20, "base": 12000.0, "amount": 2400.0}],
+    "total": 14400.0, "amount_due": 14400.0, ...
+  },
+  "validation": {"status": "needs_review", "confidence": 0.88, "errors": 1, "warnings": 0,
+                 "issues": [...], "checks": {...}, "field_confidence": {...}, "evidence": {...}}
+}</code></pre></div>
+      <p>While extraction runs the answer is <code>409</code> with <code>"code": "not_ready"</code> and a <code>Retry-After</code> header; after a failure, <code>422</code> with <code>"code": "extraction_failed"</code>.</p>
+
+      <h3 id="api-validate">Validating the data</h3>
+      <p>Optional JSON body:</p>
+      <table class="ref">
+        <thead><tr><th>Field</th><th>Effect</th></tr></thead>
+        <tbody>
+          <tr><td><code>data</code></td><td>The corrected invoice (the whole JSON from <code>/data</code>, edited). Checks run again and each change is logged in the corrections history.</td></tr>
+          <tr><td><code>approve</code></td><td><code>true</code> by default: the invoice then becomes <code>validated</code>, even if checks still fail (like the Valider button). <code>false</code>: save and check only; read <code>status</code> and <code>validation</code> in the response to see whether the data passes.</td></tr>
+        </tbody>
+      </table>
+      <p>With no body, the call validates the invoice as extracted. The response holds the updated status, <code>data</code> and <code>validation</code>.</p>
+      <div class="code"><span class="lang">bash</span><button class="copy" type="button">Copy</button><pre><code>curl -X POST <span class="base-url">https://app.paperlift.ma</span>/v1/invoices/1042/validate \
+  -H "Authorization: Bearer $PAPERLIFT_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"data": { ...invoice JSON from /data, corrected... }, "approve": true}'</code></pre></div>
+
+      <h3>Full example (Python)</h3>
+      <div class="code"><span class="lang">python</span><button class="copy" type="button">Copy</button><pre><code>import os, time, requests
+
+BASE = "<span class="base-url">https://app.paperlift.ma</span>/v1"
+H = {"Authorization": f"Bearer {os.environ['PAPERLIFT_TOKEN']}"}
+
+with open("facture-0872.pdf", "rb") as f:
+    inv = requests.post(f"{BASE}/invoices", headers=H, files={"file": f}).json()[0]
+if "id" not in inv:
+    raise SystemExit(inv["error"])                     # rejected or duplicate
+
+while True:                                            # or wait for the webhook instead
+    r = requests.get(f"{BASE}/invoices/{inv['id']}/data", headers=H)
+    if r.status_code != 409:
+        break
+    time.sleep(int(r.headers.get("Retry-After", 5)))
+r.raise_for_status()
+result = r.json()
+
+if result["status"] == "needs_review":
+    data = result["data"]
+    # ...fix the fields named in result["validation"]["issues"]...
+    result = requests.post(f"{BASE}/invoices/{inv['id']}/validate", headers=H,
+                           json={"data": data}).json()
+print(result["status"], result["data"]["total"])</code></pre></div>
+
+      <h3 id="api-errors">Errors</h3>
+      <p>Body <code>{"detail": "…", "code": "…"}</code> (<code>code</code> when there is one).</p>
+      <table class="ref">
+        <thead><tr><th>HTTP</th><th>Case</th></tr></thead>
+        <tbody>
+          <tr><td><code>401</code></td><td>Token missing, unknown or revoked (<code>unauthorized</code>).</td></tr>
+          <tr><td><code>402</code></td><td>Plan used up (<code>quota_exceeded</code>, with <code>usage</code>). Nothing is counted.</td></tr>
+          <tr><td><code>404</code></td><td>Invoice doesn't exist or belongs to another account.</td></tr>
+          <tr><td><code>409</code></td><td>Extraction not finished (<code>not_ready</code>) or nothing to validate (<code>no_data</code>).</td></tr>
+          <tr><td><code>422</code></td><td>Invalid request (no file, too many files, <code>data</code> not an object) or failed extraction.</td></tr>
+          <tr><td><code>502</code></td><td>Extraction engine briefly unreachable: retry.</td></tr>
+        </tbody>
+      </table>
     </section>
 
     <section id="testing">

@@ -194,6 +194,16 @@ corrected value, reviewer from the proxy's basic-auth user): `GET /api/correctio
 
 ## API
 
+**Public API for customers (`web/`, `/v1`).** Accounts create API clients in Compte > API (table
+`accounts_api_clients`; token `pl_<client id>_<secret>` shown once, only its sha256 stored, revocable).
+Calls send `Authorization: Bearer <token>` (or `X-API-Key`), no cookie, no CSRF header:
+`POST /v1/invoices` (multipart `file`/`files`, same quota as the app), `GET /v1/invoices[?status=&q=]`,
+`GET /v1/invoices/{id}` (status, checks, key fields), `GET /v1/invoices/{id}/data` (invoice JSON +
+validation; 409 `not_ready` while running), `POST /v1/invoices/{id}/validate` (optional
+`{"data": ..., "approve": true|false}`: save corrections, re-check, approve), `GET /v1/usage`. Reviewer
+recorded as `email (API: client name)`. Documented in the developer docs (`/docs#api`, FR and EN).
+
+
 Engine API (`backend/`). With `BACKEND_API_KEY` set every `/api` call needs `X-API-Key` (or
 `Authorization: Bearer`); `X-Owner` scopes a call to one tenant.
 

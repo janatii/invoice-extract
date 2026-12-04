@@ -16,6 +16,9 @@
     document.cookie = `docs_lang=${a.dataset.docsLang}; path=/docs; max-age=31536000; samesite=lax`;
   }));
 
+  // API examples use this site's own address
+  document.querySelectorAll(".base-url").forEach((e) => (e.textContent = location.origin));
+
   document.querySelectorAll(".code .copy").forEach((b) => b.addEventListener("click", async () => {
     const text = b.parentElement.querySelector("pre").innerText;
     try { await navigator.clipboard.writeText(text); b.textContent = T.copied; } catch { b.textContent = T.failed; }

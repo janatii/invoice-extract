@@ -43,6 +43,7 @@
       <li><a href="#reponses">Réponses et nouvelles tentatives</a></li>
       <li><a href="#doublons">Doublons et mises à jour</a></li>
       <li><a href="#erp">Intégrer à votre ERP</a></li>
+      <li><a href="#api">API REST</a></li>
       <li><a href="#tester">Tester</a></li>
       <li><a href="#depannage">Dépannage</a></li>
       <li><a href="#securite">Bonnes pratiques</a></li>
@@ -51,7 +52,7 @@
 
   <main class="doc">
     <h1>Recevoir vos factures dans votre ERP</h1>
-    <p class="lead">Dès qu'une facture est validée dans Paperlift, nous l'envoyons à votre système en JSON par un appel HTTP (webhook). Cette page explique comment le recevoir, l'authentifier et l'enregistrer dans votre comptabilité.</p>
+    <p class="lead">Dès qu'une facture est validée dans Paperlift, nous l'envoyons à votre système en JSON par un appel HTTP (webhook). Cette page explique comment le recevoir, l'authentifier et l'enregistrer dans votre comptabilité. Pour envoyer des factures, suivre leur traitement et les valider depuis votre système, voir l'<a href="#api">API REST</a>.</p>
 
     <div class="mine" id="mine" hidden>
       <b>Votre configuration</b>
@@ -434,6 +435,146 @@ grant_type=client_credentials&amp;scope=factures.ecriture</code></pre></div>
         a_verifier=inv["validation"]["errors"] &gt; 0,   # validée automatiquement avec erreurs
     )</code></pre></div>
       <p>Besoin du fichier original (PDF ou image) dans votre GED ? Le nom du fichier est dans <code>filename</code> ; le téléchargement se fait depuis l'application (bouton <b>Original</b> de la facture).</p>
+    </section>
+
+    <section id="api">
+      <h2>API REST</h2>
+      <p>En plus du webhook, votre ERP ou vos scripts peuvent piloter Paperlift directement : envoyer des factures, suivre leur traitement, récupérer le JSON extrait et le valider. Toutes les réponses sont en JSON, les dates en UTC (ISO 8601).</p>
+
+      <h3 id="api-auth">Clients et jetons</h3>
+      <ol class="steps-n">
+        <li><span>Ouvrez <b>Compte › API</b> (<a href="/app#api">lien direct</a>), nommez le client (« ERP Sage », « script compta »…) et cliquez sur <b>Créer un client</b>.</span></li>
+        <li><span>Copiez le jeton affiché (<code>pl_xxxxxxxx_…</code>) : il n'est montré qu'une fois. Nous n'en gardons qu'une empreinte. La première partie (<code>pl_xxxxxxxx</code>) est l'identifiant du client, visible dans la liste.</span></li>
+        <li><span>Envoyez-le dans chaque appel : <code>Authorization: Bearer &lt;jeton&gt;</code> (ou <code>X-API-Key: &lt;jeton&gt;</code>).</span></li>
+      </ol>
+      <p>Un client par application : en cas de fuite, révoquez-le dans la liste, l'accès est coupé immédiatement sans toucher aux autres. Les appels faits par un client apparaissent dans l'historique de révision sous la forme <code>votre@email (API: nom du client)</code>. Les factures envoyées par l'API comptent dans votre formule, comme celles importées dans l'application.</p>
+
+      <h3>Points d'accès</h3>
+      <table class="ref">
+        <thead><tr><th>Méthode et chemin</th><th>Rôle</th></tr></thead>
+        <tbody>
+          <tr><td><code>POST /v1/invoices</code></td><td>Envoyer une ou plusieurs factures (<code>multipart/form-data</code>).</td></tr>
+          <tr><td><code>GET /v1/invoices</code></td><td>Lister vos factures (<code>status</code>, <code>q</code>, <code>limit</code> ≤ 200, <code>offset</code>).</td></tr>
+          <tr><td><code>GET /v1/invoices/{id}</code></td><td>État du traitement, contrôles et champs principaux d'une facture.</td></tr>
+          <tr><td><code>GET /v1/invoices/{id}/data</code></td><td>Le JSON extrait complet et le rapport de contrôle.</td></tr>
+          <tr><td><code>POST /v1/invoices/{id}/validate</code></td><td>Corriger (facultatif) puis valider la facture.</td></tr>
+          <tr><td><code>GET /v1/usage</code></td><td>Formule, factures utilisées et restantes, client du jeton.</td></tr>
+        </tbody>
+      </table>
+
+      <h3 id="api-submit">Envoyer des factures</h3>
+      <p>Un ou plusieurs champs <code>file</code> (ou <code>files</code>), 20 fichiers maximum par appel, PDF, JPEG ou PNG de 25 Mo maximum chacun. La réponse <code>202</code> arrive tout de suite, avant l'extraction : un élément par fichier, dans l'ordre de l'envoi. Un fichier refusé (<code>rejected</code>) ou déjà envoyé (<code>duplicate</code>, avec <code>duplicate_of</code>) n'a pas d'<code>id</code> et n'est pas décompté. Ajoutez <code>?allow_duplicates=true</code> pour forcer un nouvel envoi du même fichier.</p>
+      <div class="code"><span class="lang">bash</span><button class="copy" type="button">Copier</button><pre><code>curl -X POST <span class="base-url">https://app.paperlift.ma</span>/v1/invoices \
+  -H "Authorization: Bearer $PAPERLIFT_TOKEN" \
+  -F "file=@facture-0872.pdf" \
+  -F "file=@scan-2026-12.jpg"</code></pre></div>
+      <div class="code"><span class="lang">json</span><button class="copy" type="button">Copier</button><pre><code>[
+  {"id": 1042, "filename": "facture-0872.pdf", "status": "queued", "confidence": null,
+   "validation": null, "links": {"self": "/v1/invoices/1042", "data": "/v1/invoices/1042/data",
+   "validate": "/v1/invoices/1042/validate"}, ...},
+  {"filename": "scan-2026-12.jpg", "status": "duplicate", "duplicate_of": 977,
+   "error": "Same file already uploaded as #977 (scan-2026-12.jpg)"}
+]</code></pre></div>
+      <p>Selon le réglage « Vérification avant validation » de votre compte, chaque facture extraite finit en <code>needs_review</code> (en attente de votre validation, dans l'application ou par l'API) ou directement en <code>validated</code>.</p>
+
+      <h3 id="api-status">Suivre une facture</h3>
+      <table class="ref">
+        <thead><tr><th>status</th><th>Signification</th></tr></thead>
+        <tbody>
+          <tr><td><code>queued</code></td><td>En file d'attente.</td></tr>
+          <tr><td><code>processing</code></td><td>Extraction en cours (<code>stage</code> indique l'étape). Comptez de 20 s à 1 min par facture.</td></tr>
+          <tr><td><code>needs_review</code></td><td>Extraite ; à vérifier (contrôles en échec détaillés dans <code>validation.issues</code>, ou vérification humaine demandée).</td></tr>
+          <tr><td><code>validated</code></td><td>Validée : données définitives. Le webhook <code>invoice.validated</code> part à ce moment.</td></tr>
+          <tr><td><code>error</code></td><td>Extraction impossible (<code>error</code> donne la raison).</td></tr>
+        </tbody>
+      </table>
+      <div class="code"><span class="lang">json</span><button class="copy" type="button">Copier</button><pre><code>{
+  "id": 1042, "filename": "facture-0872.pdf",
+  "status": "needs_review", "stage": null, "error": null,
+  "created_at": "2026-12-04T09:12:03+00:00", "updated_at": "2026-12-04T09:12:41+00:00",
+  "page_count": 1, "confidence": 0.88,
+  "invoice_number": "FA-2026-0872", "invoice_date": "2026-11-28",
+  "vendor_name": "Atlas Fournitures SARL", "total": 14400.0, "currency": "MAD",
+  "edited": false, "reviewed_at": null, "reviewed_by": null,
+  "validation": {"status": "needs_review", "confidence": 0.88,
+                 "errors": 1, "warnings": 0,
+                 "issues": [{"code": "totals_mismatch", "severity": "error",
+                             "message": "...", "fields": ["total"]}]},
+  "links": {"self": "/v1/invoices/1042", "data": "/v1/invoices/1042/data", "validate": "/v1/invoices/1042/validate"}
+}</code></pre></div>
+      <p>Plutôt que d'interroger en boucle, configurez le <a href="#apercu">webhook</a> : il vous envoie chaque facture validée. Si vous interrogez, espacez les appels de 5 s au moins.</p>
+
+      <h3 id="api-data">Récupérer le JSON</h3>
+      <p><code>data</code> suit le même schéma que le <a href="#contenu">contenu du webhook</a> (champ <code>invoice.data</code>) et inclut les corrections humaines. <code>validation</code> est le rapport complet des contrôles (<code>issues</code> : chaque problème avec <code>code</code>, <code>severity</code> error|warning, <code>message</code> et <code>fields</code> ; <code>checks</code> ; confiance par champ). <code>errors</code> et <code>warnings</code> sont des nombres.</p>
+      <div class="code"><span class="lang">json</span><button class="copy" type="button">Copier</button><pre><code>{
+  "id": 1042, "status": "needs_review", "confidence": 0.88,
+  "data": {
+    "invoice_number": "FA-2026-0872", "invoice_date": "2026-11-28", "currency": "MAD",
+    "vendor": {"name": "Atlas Fournitures SARL", "ice": "001234567000089", ...},
+    "buyer": {...},
+    "line_items": [{"description": "Ramette A4", "quantity": 120, "unit_price": 100.0, "amount": 12000.0, ...}],
+    "subtotal": 12000.0, "taxes": [{"rate": 20, "base": 12000.0, "amount": 2400.0}],
+    "total": 14400.0, "amount_due": 14400.0, ...
+  },
+  "validation": {"status": "needs_review", "confidence": 0.88, "errors": 1, "warnings": 0,
+                 "issues": [...], "checks": {...}, "field_confidence": {...}, "evidence": {...}}
+}</code></pre></div>
+      <p>Tant que l'extraction tourne, la réponse est <code>409</code> avec <code>"code": "not_ready"</code> et un en-tête <code>Retry-After</code> ; après un échec, <code>422</code> avec <code>"code": "extraction_failed"</code>.</p>
+
+      <h3 id="api-validate">Valider les données</h3>
+      <p>Corps JSON facultatif :</p>
+      <table class="ref">
+        <thead><tr><th>Champ</th><th>Effet</th></tr></thead>
+        <tbody>
+          <tr><td><code>data</code></td><td>La facture corrigée (le JSON complet reçu de <code>/data</code>, modifié). Les contrôles sont relancés et chaque changement est enregistré dans l'historique des corrections.</td></tr>
+          <tr><td><code>approve</code></td><td><code>true</code> par défaut : la facture passe ensuite en <code>validated</code>, même si des contrôles échouent encore (comme le bouton Valider). <code>false</code> : enregistre et contrôle seulement ; lisez <code>status</code> et <code>validation</code> dans la réponse pour savoir si les données passent les contrôles.</td></tr>
+        </tbody>
+      </table>
+      <p>Sans corps, l'appel valide la facture telle qu'extraite. La réponse contient l'état, <code>data</code> et <code>validation</code> à jour.</p>
+      <div class="code"><span class="lang">bash</span><button class="copy" type="button">Copier</button><pre><code>curl -X POST <span class="base-url">https://app.paperlift.ma</span>/v1/invoices/1042/validate \
+  -H "Authorization: Bearer $PAPERLIFT_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"data": { ...invoice JSON from /data, corrected... }, "approve": true}'</code></pre></div>
+
+      <h3>Exemple complet (Python)</h3>
+      <div class="code"><span class="lang">python</span><button class="copy" type="button">Copier</button><pre><code>import os, time, requests
+
+BASE = "<span class="base-url">https://app.paperlift.ma</span>/v1"
+H = {"Authorization": f"Bearer {os.environ['PAPERLIFT_TOKEN']}"}
+
+with open("facture-0872.pdf", "rb") as f:
+    inv = requests.post(f"{BASE}/invoices", headers=H, files={"file": f}).json()[0]
+if "id" not in inv:
+    raise SystemExit(inv["error"])                     # rejected or duplicate
+
+while True:                                            # or wait for the webhook instead
+    r = requests.get(f"{BASE}/invoices/{inv['id']}/data", headers=H)
+    if r.status_code != 409:
+        break
+    time.sleep(int(r.headers.get("Retry-After", 5)))
+r.raise_for_status()
+result = r.json()
+
+if result["status"] == "needs_review":
+    data = result["data"]
+    # ...fix the fields named in result["validation"]["issues"]...
+    result = requests.post(f"{BASE}/invoices/{inv['id']}/validate", headers=H,
+                           json={"data": data}).json()
+print(result["status"], result["data"]["total"])</code></pre></div>
+
+      <h3 id="api-errors">Erreurs</h3>
+      <p>Corps <code>{"detail": "…", "code": "…"}</code> (<code>code</code> quand il existe).</p>
+      <table class="ref">
+        <thead><tr><th>HTTP</th><th>Cas</th></tr></thead>
+        <tbody>
+          <tr><td><code>401</code></td><td>Jeton absent, inconnu ou révoqué (<code>unauthorized</code>).</td></tr>
+          <tr><td><code>402</code></td><td>Formule épuisée (<code>quota_exceeded</code>, avec <code>usage</code>). Rien n'est décompté.</td></tr>
+          <tr><td><code>404</code></td><td>Facture inexistante ou appartenant à un autre compte.</td></tr>
+          <tr><td><code>409</code></td><td>Extraction pas terminée (<code>not_ready</code>) ou rien à valider (<code>no_data</code>).</td></tr>
+          <tr><td><code>422</code></td><td>Requête invalide (aucun fichier, trop de fichiers, <code>data</code> qui n'est pas un objet) ou extraction en échec.</td></tr>
+          <tr><td><code>502</code></td><td>Moteur d'extraction momentanément injoignable : réessayez.</td></tr>
+        </tbody>
+      </table>
     </section>
 
     <section id="tester">

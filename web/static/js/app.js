@@ -748,7 +748,36 @@ $$(".code-tabs .subtabs button").forEach((b) => (b.onclick = () => {
 async function loadAccountSettings() {
   acct = await api("/auth/settings");
   renderSettings();
+  loadApiClients();
 }
+
+// ---- API clients (public /v1 API)
+const fmtWhen = (t) => (t ? esc(t.slice(0, 16).replace("T", " ")) + " UTC" : '<span class="muted">jamais</span>');
+async function loadApiClients() {
+  const rows = await api("/auth/api-clients");
+  $("#api-clients").innerHTML = rows.length
+    ? rows.map((c) => `<tr><td>${esc(c.name)}</td><td><code>${esc(c.client_id)}</code></td><td>${fmtWhen(c.created_at)}</td>
+        <td>${fmtWhen(c.last_used_at)}</td><td><button class="btn plain" type="button" data-revoke="${c.id}" data-name="${esc(c.name)}">Révoquer</button></td></tr>`).join("")
+    : `<tr><td colspan="5" class="muted">Aucun client API.</td></tr>`;
+}
+$("#api-client-form").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  try {
+    const c = await postJSON("/auth/api-clients", { name: e.target.name.value });
+    e.target.reset();
+    $("#api-token-name").textContent = c.name;
+    $("#api-token-value").textContent = c.token;
+    $("#api-token-once").hidden = false;
+    loadApiClients();
+  } catch (ex) { toast(ex.message); }
+});
+$("#api-token-copy").onclick = async () => { await navigator.clipboard.writeText($("#api-token-value").textContent); toast("Jeton copié"); };
+$("#api-clients").addEventListener("click", async (e) => {
+  const b = e.target.closest("[data-revoke]");
+  if (!b || !confirm(`Révoquer « ${b.dataset.name} » ? Les appels avec son jeton seront refusés immédiatement.`)) return;
+  try { await api(`/auth/api-clients/${b.dataset.revoke}`, { method: "DELETE" }); $("#api-token-once").hidden = true; loadApiClients(); toast("Client révoqué"); }
+  catch (ex) { toast(ex.message); }
+});
 
 $("#set-review").addEventListener("change", async (e) => {
   try {
@@ -887,7 +916,7 @@ async function refreshQueue() {
   try { PLANS = (await api("/auth/config")).plans; } catch {}
   $("#new-user-plan").innerHTML = planOptions("free");
   await loadMe();
-  if (location.hash === "#webhook") { showTab("account"); showAcctPane("webhook"); }   // link from /docs
+  if (location.hash === "#webhook" || location.hash === "#api") { showTab("account"); showAcctPane(location.hash.slice(1)); }   // links from /docs
   refreshCounts();
   setInterval(refreshCounts, 15000);
 })();

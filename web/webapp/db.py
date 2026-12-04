@@ -61,6 +61,17 @@ CREATE TABLE IF NOT EXISTS accounts_webhook_deliveries (
     UNIQUE (user_id, invoice_id)
 );
 CREATE INDEX IF NOT EXISTS idx_accounts_deliveries_due ON accounts_webhook_deliveries(status, next_attempt_at);
+CREATE TABLE IF NOT EXISTS accounts_api_clients (
+    id            {ID},
+    user_id       BIGINT NOT NULL,
+    name          TEXT NOT NULL,              -- what the account calls it (e.g. "ERP Sage")
+    client_id     TEXT NOT NULL UNIQUE,       -- public part of the token: pl_<8 hex>
+    token_hash    TEXT NOT NULL UNIQUE,       -- sha256 of the whole token (the token is shown once)
+    created_at    TEXT NOT NULL,
+    last_used_at  TEXT,
+    revoked_at    TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_accounts_api_clients_user ON accounts_api_clients(user_id);
 """
 
 # Columns added after the first release; created on start-up when missing.
@@ -241,6 +252,7 @@ def delete_user(user_id: int) -> None:
     with conn() as c:
         c.execute("DELETE FROM accounts_sessions WHERE user_id=?", (user_id,))
         c.execute("DELETE FROM accounts_webhook_deliveries WHERE user_id=?", (user_id,))
+        c.execute("DELETE FROM accounts_api_clients WHERE user_id=?", (user_id,))
         c.execute("DELETE FROM accounts_users WHERE id=?", (user_id,))
 
 
@@ -352,3 +364,51 @@ def deliveries_for(user_id: int, invoice_ids: list[int]) -> dict[int, dict]:
         rows = c.all(f"SELECT * FROM accounts_webhook_deliveries WHERE user_id=? AND invoice_id IN "
                      f"({','.join('?' * len(invoice_ids))})", (user_id, *invoice_ids))
     return {int(r["invoice_id"]): _delivery_out(r) for r in rows}
+
+
+# ---------------------------------------------------------------- API clients (public /v1 API)
+
+MAX_API_CLIENTS = 20
+
+
+def _client_out(r: dict) -> dict:
+    return {k: r[k] for k in ("id", "name", "client_id", "created_at", "last_used_at", "revoked_at")}
+
+
+def list_api_clients(user_id: int) -> list[dict]:
+    with conn() as c:
+        return [_client_out(r) for r in c.all(
+            "SELECT * FROM accounts_api_clients WHERE user_id=? AND revoked_at IS NULL ORDER BY id", (user_id,))]
+
+
+def create_api_client(user_id: int, name: str) -> tuple[dict, str]:
+    """A new client and its token (pl_<client id>_<secret>). Only the hash is kept: the token is shown once."""
+    client_id = f"pl_{secrets.token_hex(4)}"
+    token = f"{client_id}_{secrets.token_urlsafe(32)}"
+    with conn() as c:
+        n = c.one("SELECT COUNT(*) AS n FROM accounts_api_clients WHERE user_id=? AND revoked_at IS NULL", (user_id,))
+        if int(n["n"]) >= MAX_API_CLIENTS:
+            raise ValueError(f"{MAX_API_CLIENTS} clients API maximum par compte")
+        r = c.one("INSERT INTO accounts_api_clients (user_id, name, client_id, token_hash, created_at) "
+                  "VALUES (?, ?, ?, ?, ?) RETURNING *", (user_id, name, client_id, _token_hash(token), iso(now())))
+    return _client_out(r), token
+
+
+def revoke_api_client(user_id: int, client_pk: int) -> bool:
+    with conn() as c:
+        cur = c.execute("UPDATE accounts_api_clients SET revoked_at=? WHERE id=? AND user_id=? AND revoked_at IS NULL",
+                        (iso(now()), client_pk, user_id))
+        return cur.rowcount == 1
+
+
+def api_client_user(token: str | None) -> tuple[dict, dict] | None:
+    """(user, client) for a valid, unrevoked token; records the use."""
+    if not token or not token.startswith("pl_"):
+        return None
+    with conn() as c:
+        r = c.one("SELECT * FROM accounts_api_clients WHERE token_hash=? AND revoked_at IS NULL", (_token_hash(token),))
+        if not r:
+            return None
+        c.execute("UPDATE accounts_api_clients SET last_used_at=? WHERE id=?", (iso(now()), r["id"]))
+    user = get_user(int(r["user_id"]))
+    return (user, _client_out(r)) if user else None

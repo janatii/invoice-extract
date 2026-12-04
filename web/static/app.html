@@ -104,6 +104,7 @@
     <div class="subnav" role="tablist" aria-label="Sections du compte">
       <button class="active" data-acct="profile" type="button" role="tab">Profil et formule</button>
       <button data-acct="webhook" type="button" role="tab">Webhook et authentification</button>
+      <button data-acct="api" type="button" role="tab">API</button>
     </div>
 
     <!-- Profil et formule -->
@@ -129,6 +130,27 @@
       <h2 class="section-title">Formules</h2>
       <div id="plan-cards" class="plan-cards"></div>
       <p class="small muted">Le changement de formule est appliqué par notre équipe après votre demande. Pour l'installation on-premise, nous vous contactons pour un devis.</p>
+    </div>
+
+    <!-- API -->
+    <div id="acct-api" class="acct-pane">
+      <section class="panel pad">
+        <h2 class="row" style="justify-content:space-between">Clients API <a class="small" href="/docs#api" target="_blank" rel="noopener" style="font-weight:600">Documentation de l'API →</a></h2>
+        <p class="small muted" style="margin:0 0 12px">Envoyez des factures, suivez leur traitement, récupérez le JSON et validez-les depuis votre ERP ou vos scripts. Créez un client par application : chacun a son jeton et peut être révoqué seul. Les factures envoyées par l'API comptent dans votre formule.</p>
+        <form id="api-client-form" class="row" style="gap:8px;flex-wrap:wrap;align-items:end">
+          <label class="field" style="flex:1;min-width:220px;margin:0">Nom du client<input name="name" maxlength="80" placeholder="ERP Sage, script comptable…" autocomplete="off"></label>
+          <button class="btn" type="submit">Créer un client</button>
+        </form>
+        <div id="api-token-once" class="secret-row" hidden style="margin-top:14px;padding:12px;border:1px solid var(--line, #ddd);border-radius:10px">
+          <span class="small"><b>Jeton du client <span id="api-token-name"></span></b> — copiez-le maintenant, il ne sera plus affiché.</span>
+          <code id="api-token-value"></code>
+          <button class="btn plain" type="button" id="api-token-copy">Copier</button>
+        </div>
+        <table class="admin-table" style="margin-top:16px">
+          <thead><tr><th>Nom</th><th>Identifiant</th><th>Créé le</th><th>Dernière utilisation</th><th></th></tr></thead>
+          <tbody id="api-clients"></tbody>
+        </table>
+      </section>
     </div>
 
     <!-- Webhook et authentification -->

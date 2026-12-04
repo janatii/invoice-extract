@@ -212,6 +212,31 @@ async def test_webhook(user: dict = Depends(require_user)):
     return {"ok": error is None, "error": error, **_settings(db.get_user(user["id"]))}
 
 
+@app.get("/auth/api-clients")
+def get_api_clients(user: dict = Depends(require_user)):
+    return db.list_api_clients(user["id"])
+
+
+@app.post("/auth/api-clients", status_code=201)
+def create_api_client(body: dict = Body(...), user: dict = Depends(require_user)):
+    """{"name": "ERP Sage"} -> the client and its token. The token is returned only here, once."""
+    name = _clean(body.get("name"), 80)
+    if not name:
+        raise HTTPException(422, "Donnez un nom au client API")
+    try:
+        out, token = db.create_api_client(user["id"], name)
+    except ValueError as e:
+        raise HTTPException(422, str(e)) from e
+    return {**out, "token": token}
+
+
+@app.delete("/auth/api-clients/{client_pk}")
+def revoke_api_client(client_pk: int, user: dict = Depends(require_user)):
+    if not db.revoke_api_client(user["id"], client_pk):
+        raise HTTPException(404, "Client introuvable")
+    return {"revoked": client_pk}
+
+
 @app.post("/internal/engine-events", status_code=202)
 async def engine_event(request: Request):
     """invoice.validated events from the engine, forwarded to the owning account's webhook."""
@@ -308,11 +333,9 @@ async def forward(request: Request, path: str, user: dict, *, scoped: bool = Tru
     return Response(r.content, status_code=r.status_code, headers=keep)
 
 
-@app.post("/api/extract")
-async def extract(request: Request, user: dict = Depends(require_user)):
-    """Count the files, take them from the allowance, forward, then give back what wasn't accepted."""
-    form = await request.form()
-    files = [f for f in form.getlist("files") if hasattr(f, "read")]
+async def submit(user: dict, files: list, params, reviewer: str) -> JSONResponse:
+    """Count the files, take them from the allowance, forward, then give back what wasn't accepted.
+    Shared by the app (session) and the public API (/v1, token)."""
     if not files:
         raise HTTPException(422, "Aucun fichier reçu")
     if len(files) > config.MAX_UPLOAD_FILES:
@@ -326,10 +349,10 @@ async def extract(request: Request, user: dict = Depends(require_user)):
         return JSONResponse({"detail": msg, "code": "quota_exceeded", "usage": usage}, status_code=402)
     multipart = [("files", (f.filename or "upload", await f.read(), f.content_type or "application/octet-stream"))
                  for f in files]
-    h = {"X-Owner": owner_id(user), "X-Forwarded-User": user["email"],
+    h = {"X-Owner": owner_id(user), "X-Forwarded-User": reviewer,
          "X-Review-Policy": "always" if fresh["review_required"] else "never"}
     try:
-        r = await client.post("/api/extract", params=request.query_params, files=multipart, headers=h)
+        r = await client.post("/api/extract", params=params, files=multipart, headers=h)
     except httpx.HTTPError as e:
         db.release(user["id"], len(files))
         raise HTTPException(502, "Le moteur d'extraction est injoignable. Réessayez dans un instant.") from e
@@ -340,6 +363,16 @@ async def extract(request: Request, user: dict = Depends(require_user)):
     # Not counted: files the engine refused (no id) and ones it stored but couldn't queue (status error).
     db.release(user["id"], sum(1 for x in results if not x.get("id") or x.get("status") == "error"))
     return JSONResponse(results, status_code=r.status_code)
+
+
+def _form_files(form) -> list:
+    return [f for key, f in form.multi_items() if key in ("files", "file") and hasattr(f, "read")]
+
+
+@app.post("/api/extract")
+async def extract(request: Request, user: dict = Depends(require_user)):
+    form = await request.form()
+    return await submit(user, _form_files(form), request.query_params, user["email"])
 
 
 _USER_ROUTES = [
@@ -415,6 +448,148 @@ async def api_proxy(path: str, request: Request, user: dict = Depends(require_us
     raise HTTPException(404, "Not found")
 
 
+# ---------------------------------------------------------------- public API (/v1, token)
+# For ERPs and scripts: `Authorization: Bearer pl_..._...` (or `X-API-Key`), one token per API client,
+# created in Compte › API. No cookies, so no CSRF guard. Documented in static/docs*.html (#api).
+
+PENDING = {"queued", "processing"}
+_SUMMARY = ("id", "filename", "status", "stage", "error", "created_at", "updated_at", "page_count", "confidence",
+            "invoice_number", "invoice_date", "vendor_name", "total", "currency", "edited", "reviewed_at",
+            "reviewed_by")
+
+
+def _v1_error(status: int, detail: str, code: str) -> JSONResponse:
+    return JSONResponse({"detail": detail, "code": code}, status_code=status,
+                        headers={"WWW-Authenticate": "Bearer"} if status == 401 else None)
+
+
+class _ApiAuthError(Exception):
+    pass
+
+
+@app.exception_handler(_ApiAuthError)
+async def _api_auth_error(_request: Request, _exc: _ApiAuthError):
+    return _v1_error(401, "Invalid or missing API token", "unauthorized")
+
+
+def require_api_client(request: Request) -> dict:
+    """The account behind the token, with `_client` (the API client) and `_reviewer` (for the audit trail)."""
+    token = request.headers.get("x-api-key", "").strip()
+    auth = request.headers.get("authorization", "")
+    if not token and auth.lower().startswith("bearer "):
+        token = auth[7:].strip()
+    found = db.api_client_user(token)
+    if not found:
+        raise _ApiAuthError()
+    user, api_client = found
+    return {**user, "_client": api_client, "_reviewer": f"{user['email']} (API: {api_client['name']})"}
+
+
+def _summary(inv: dict) -> dict:
+    out = {k: inv.get(k) for k in _SUMMARY}
+    v = inv.get("validation") or {}
+    out["validation"] = {k: v.get(k) for k in ("status", "confidence", "errors", "warnings", "issues")
+                         if k in v} if v else None   # errors/warnings are counts, issues the details
+    out["links"] = {"self": f"/v1/invoices/{inv['id']}", "data": f"/v1/invoices/{inv['id']}/data",
+                    "validate": f"/v1/invoices/{inv['id']}/validate"}
+    return out
+
+
+async def _engine(method: str, path: str, user: dict, **kw) -> httpx.Response:
+    h = {"X-Owner": owner_id(user), "X-Forwarded-User": user["_reviewer"]}
+    try:
+        return await client.request(method, f"/api/{path}", headers=h, **kw)
+    except httpx.HTTPError as e:
+        log.warning("engine unreachable: %s", e)
+        raise HTTPException(502, "Extraction engine unreachable, retry shortly") from e
+
+
+async def _engine_invoice(invoice_id: int, user: dict) -> dict:
+    r = await _engine("GET", f"invoices/{invoice_id}", user)
+    if r.status_code == 404:
+        raise HTTPException(404, "Invoice not found")
+    r.raise_for_status()
+    return r.json()
+
+
+@app.get("/v1/usage")
+def v1_usage(user: dict = Depends(require_api_client)):
+    """Plan and invoices left, plus the client the token belongs to."""
+    return {"client": user["_client"], **db.public_user(user)["usage"]}
+
+
+@app.post("/v1/invoices", status_code=202)
+async def v1_submit(request: Request, user: dict = Depends(require_api_client)):
+    """multipart/form-data, one or more `file` / `files` parts (PDF, JPEG, PNG, 25 MB each)."""
+    form = await request.form()
+    r = await submit(user, _form_files(form), request.query_params, user["_reviewer"])
+    if r.status_code != 202:
+        return r
+    rows = json.loads(r.body)
+    return JSONResponse([_summary(x) if isinstance(x.get("id"), int) else x for x in rows],
+                        status_code=202)
+
+
+@app.get("/v1/invoices")
+async def v1_list(status: str | None = None, q: str | None = None, limit: int = 50, offset: int = 0,
+                  user: dict = Depends(require_api_client)):
+    params = {"limit": max(1, min(limit, 200)), "offset": max(0, offset)}
+    if status:
+        params["status"] = status
+    if q:
+        params["q"] = q
+    r = await _engine("GET", "invoices", user, params=params)
+    r.raise_for_status()
+    return [_summary(x) for x in r.json()]
+
+
+@app.get("/v1/invoices/{invoice_id}")
+async def v1_invoice(invoice_id: int, user: dict = Depends(require_api_client)):
+    """Processing status, checks and key fields of one invoice."""
+    return _summary(await _engine_invoice(invoice_id, user))
+
+
+@app.get("/v1/invoices/{invoice_id}/data")
+async def v1_invoice_data(invoice_id: int, user: dict = Depends(require_api_client)):
+    """The extracted invoice JSON (with human corrections) and the full check report."""
+    inv = await _engine_invoice(invoice_id, user)
+    if inv["status"] in PENDING:
+        return JSONResponse({"detail": "Extraction still running", "code": "not_ready", "status": inv["status"]},
+                            status_code=409, headers={"Retry-After": "5"})
+    if inv["status"] == "error":
+        return JSONResponse({"detail": inv.get("error") or "Extraction failed", "code": "extraction_failed",
+                             "status": "error"}, status_code=422)
+    return {"id": inv["id"], "status": inv["status"], "confidence": inv.get("confidence"),
+            "data": inv.get("data"), "validation": inv.get("validation")}
+
+
+@app.post("/v1/invoices/{invoice_id}/validate")
+async def v1_validate(invoice_id: int, body: dict | None = Body(None), user: dict = Depends(require_api_client)):
+    """Optional {"data": {...corrected invoice...}, "approve": true}. Corrections are saved and checked
+    again; with approve (default) the invoice is then marked validated, which sends the webhook."""
+    body = body or {}
+    data = body.get("data")
+    if data is not None and not isinstance(data, dict):
+        raise HTTPException(422, "`data` must be the invoice JSON object")
+    inv = await _engine_invoice(invoice_id, user)
+    if inv["status"] in PENDING:
+        return JSONResponse({"detail": "Extraction still running", "code": "not_ready", "status": inv["status"]},
+                            status_code=409, headers={"Retry-After": "5"})
+    if data is not None:
+        r = await _engine("PUT", f"invoices/{invoice_id}", user, json={"data": data})
+        if r.status_code >= 400:
+            return Response(r.content, status_code=r.status_code, media_type="application/json")
+        inv = r.json()
+    if body.get("approve", True) and inv["status"] != "validated":
+        r = await _engine("POST", f"invoices/{invoice_id}/approve", user)
+        if r.status_code == 409:
+            return JSONResponse({"detail": "Nothing to validate: the extraction produced no data",
+                                 "code": "no_data"}, status_code=409)
+        r.raise_for_status()
+        inv = r.json()
+    return {**_summary(inv), "data": inv.get("data"), "validation": inv.get("validation")}
+
+
 # ---------------------------------------------------------------- pages
 
 _ASSET = re.compile(r"""(["'])(/static/[^"'?#]+\.(?:js|css))\1""")
@@ -467,7 +642,7 @@ DOCS_PAGES = {"fr": "docs.html", "en": "docs.en.html"}
 @app.get("/docs")
 @app.get("/docs/{lang}")
 def docs_page(request: Request, lang: str | None = None):
-    """Developer docs (webhook integration), for signed-in accounts. French by default; /docs/en in
+    """Developer docs (webhook and /v1 REST API), for signed-in accounts. French by default; /docs/en in
     English. /docs follows the reader's last choice (docs_lang cookie, set by the page's FR/EN switch)."""
     if not current_user(request):
         return RedirectResponse("/connexion", 302)

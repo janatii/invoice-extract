@@ -521,3 +521,118 @@ def test_developer_docs_languages(client):
     assert "Recevoir vos factures" in client.get("/docs").text
     assert client.get("/docs/de").status_code == 404
     assert TestClient(main.app).get("/docs/en", follow_redirects=False).status_code == 302
+
+
+# ---------------------------------------------------------------- public API (/v1)
+
+class ApiEngine(FakeEngine):
+    """Adds invoice 9 (still processing) and lets PUT/approve change invoice 8."""
+
+    def __init__(self):
+        super().__init__()
+        self.inv8 = {"id": 8, "status": "needs_review", "data": {"invoice_number": "F-8"},
+                     "validation": {"status": "needs_review", "errors": 1, "warnings": 0, "checks": {},
+                                    "issues": [{"code": "x", "severity": "error", "message": "m", "fields": []}]}, "owner": "user-1",
+                     "image_path": "secret.pdf", "raw_output": "..."}
+
+    def __call__(self, request):
+        path, m = request.url.path, request.method
+        if path == "/api/invoices/9":
+            self.requests.append(request)
+            return httpx.Response(200, json={"id": 9, "status": "processing"})
+        if path == "/api/invoices/8":
+            self.requests.append(request)
+            if m == "PUT":
+                self.inv8 = {**self.inv8, "data": json.loads(request.content)["data"], "edited": True}
+            return httpx.Response(200, json=self.inv8)
+        if path == "/api/invoices/404":
+            return httpx.Response(404, json={"detail": "Not found"})
+        if path == "/api/invoices/8/approve":
+            self.requests.append(request)
+            self.inv8 = {**self.inv8, "status": "validated", "reviewed_by": request.headers.get("x-forwarded-user")}
+            return httpx.Response(200, json=self.inv8)
+        return super().__call__(request)
+
+
+@pytest.fixture
+def api(client, engine, monkeypatch):
+    eng = ApiEngine()
+    main.client = httpx.AsyncClient(transport=httpx.MockTransport(eng), base_url="http://engine")
+    signup(client)
+    r = client.post("/auth/api-clients", json={"name": "ERP Sage"}, headers=H)
+    assert r.status_code == 201, r.text
+    created = r.json()
+    anon = TestClient(main.app)   # no session cookie: the token alone must work
+    anon.headers["Authorization"] = f"Bearer {created['token']}"
+    return anon, eng, created
+
+
+def test_api_client_lifecycle(client):
+    signup(client)
+    assert client.post("/auth/api-clients", json={"name": ""}, headers=H).status_code == 422
+    c = client.post("/auth/api-clients", json={"name": "ERP"}, headers=H).json()
+    assert c["token"].startswith(c["client_id"] + "_") and c["client_id"].startswith("pl_")
+    listed = client.get("/auth/api-clients").json()
+    assert [x["name"] for x in listed] == ["ERP"] and "token" not in listed[0]
+    anon = TestClient(main.app)
+    assert anon.get("/v1/usage", headers={"X-API-Key": c["token"]}).json()["client"]["name"] == "ERP"
+    assert client.get("/auth/api-clients").json()[0]["last_used_at"]
+    assert client.delete(f"/auth/api-clients/{c['id']}", headers=H).status_code == 200
+    r = anon.get("/v1/usage", headers={"X-API-Key": c["token"]})
+    assert r.status_code == 401 and r.json()["code"] == "unauthorized"
+    assert client.get("/auth/api-clients").json() == []
+
+
+def test_api_rejects_missing_or_bad_token(client):
+    anon = TestClient(main.app)
+    assert anon.get("/v1/invoices").status_code == 401
+    assert anon.get("/v1/invoices", headers={"Authorization": "Bearer pl_nope_x"}).status_code == 401
+    signup(client)   # a session cookie is not enough for /v1
+    assert client.get("/v1/invoices").status_code == 401
+
+
+def test_api_submit_counts_quota(api):
+    anon, eng, _ = api
+    files = [("file", ("a.pdf", b"%PDF", "application/pdf")), ("files", ("bad.pdf", b"x", "application/pdf"))]
+    r = anon.post("/v1/invoices", files=files)   # no X-Requested-With needed
+    assert r.status_code == 202, r.text
+    out = r.json()
+    assert out[0]["status"] == "queued" and out[0]["links"]["data"] == f"/v1/invoices/{out[0]['id']}/data"
+    assert out[1]["status"] == "rejected"
+    sent = [q for q in eng.requests if q.url.path == "/api/extract"][-1]
+    assert sent.headers["x-owner"] == f"user-{db.get_user_by_email('sara@atlas.ma')['id']}" and "API: ERP Sage" in sent.headers["x-forwarded-user"]
+    assert anon.get("/v1/usage").json()["used"] == 1
+    assert anon.post("/v1/invoices").status_code == 422
+
+
+def test_api_status_and_data(api):
+    anon, _, _ = api
+    s = anon.get("/v1/invoices/8").json()
+    assert s["status"] == "needs_review" and s["validation"]["errors"] == 1 and s["validation"]["issues"][0]["code"] == "x"
+    assert "checks" not in s["validation"]
+    assert "owner" not in s and "image_path" not in s and "data" not in s
+    d = anon.get("/v1/invoices/8/data").json()
+    assert d["data"] == {"invoice_number": "F-8"} and d["validation"]["status"] == "needs_review"
+    r = anon.get("/v1/invoices/9/data")
+    assert r.status_code == 409 and r.json()["code"] == "not_ready" and r.headers["retry-after"]
+    assert anon.get("/v1/invoices/404").status_code == 404
+    assert [x["id"] for x in anon.get("/v1/invoices?status=validated").json()] == [7, 8]
+
+
+def test_api_validate_with_corrections(api):
+    anon, eng, _ = api
+    r = anon.post("/v1/invoices/8/validate", json={"data": {"invoice_number": "F-8b"}})
+    assert r.status_code == 200, r.text
+    out = r.json()
+    assert out["status"] == "validated" and out["data"] == {"invoice_number": "F-8b"}
+    assert "API: ERP Sage" in out["reviewed_by"]
+    assert [q.method for q in eng.requests if q.url.path.startswith("/api/invoices/8")][-2:] == ["PUT", "POST"]
+    assert anon.post("/v1/invoices/9/validate").status_code == 409
+    assert anon.post("/v1/invoices/8/validate", json={"data": "x"}).status_code == 422
+
+
+def test_api_validate_check_only(api):
+    anon, eng, _ = api
+    out = anon.post("/v1/invoices/8/validate", json={"data": {"invoice_number": "F-9"}, "approve": False}).json()
+    assert out["status"] == "needs_review"
+    assert not any(q.url.path.endswith("/approve") for q in eng.requests)
